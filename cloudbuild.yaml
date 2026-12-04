@@ -1,0 +1,64 @@
+# Cloud Build: build the Docker image and push it to Artifact Registry.
+#
+# Image path:
+#   ${_GAR_REGION}-docker.pkg.dev/${PROJECT_ID}/${_GAR_REPOSITORY}/${_IMAGE_NAME}
+#
+# Tags pushed on every build:
+#   :latest
+#   :sha-<short-commit>   — immutable, for rollback (only on trigger builds,
+#                           where Cloud Build knows the commit)
+#   :<version>            — from pyproject.toml (always pushed; idempotent)
+#
+# Set _GAR_REPOSITORY on the trigger (or with --substitutions on a manual
+# `gcloud builds submit`). The build's service account needs
+# roles/artifactregistry.writer on that repository.
+#
+# Tests are not run here: they need a MariaDB service and run in CI.
+
+substitutions:
+  _GAR_REGION: europe-west4
+  _GAR_REPOSITORY: ''
+  _IMAGE_NAME: osticket-api
+
+steps:
+  - id: build-and-push
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -euo
+      - pipefail
+      - -c
+      - |
+        if [ -z "${_GAR_REPOSITORY}" ]; then
+          echo "_GAR_REPOSITORY is not set; set it on the trigger or pass --substitutions=_GAR_REPOSITORY=<repo>" >&2
+          exit 1
+        fi
+
+        IMAGE="${_GAR_REGION}-docker.pkg.dev/${PROJECT_ID}/${_GAR_REPOSITORY}/${_IMAGE_NAME}"
+        VERSION=$$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n1)
+        if [ -z "$$VERSION" ]; then
+          echo "Could not read version from pyproject.toml" >&2
+          exit 1
+        fi
+
+        TAGS="latest $$VERSION"
+        if [ -n "${SHORT_SHA}" ]; then
+          TAGS="$$TAGS sha-${SHORT_SHA}"
+        fi
+        echo "Building $$IMAGE with tags: $$TAGS"
+
+        TAG_ARGS=""
+        for t in $$TAGS; do TAG_ARGS="$$TAG_ARGS -t $$IMAGE:$$t"; done
+
+        docker build $$TAG_ARGS \
+          --label org.opencontainers.image.version="$$VERSION" \
+          --label org.opencontainers.image.revision="${COMMIT_SHA}" \
+          .
+
+        for t in $$TAGS; do docker push "$$IMAGE:$$t"; done
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  substitutionOption: ALLOW_LOOSE
+
+timeout: 1200s
