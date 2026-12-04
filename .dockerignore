@@ -15,3 +15,4 @@ error_log.txt
 log_erro.txt
 .venv
 htmlcov
+http-client.private.env.json
