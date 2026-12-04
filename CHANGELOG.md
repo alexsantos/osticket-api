@@ -8,13 +8,22 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-04
+
 ### Added
+- A Cloud Build config (`cloudbuild.yaml`) builds the Docker image and pushes it to GCP Artifact
+  Registry, tagged `latest`, the version from `pyproject.toml` and, on trigger builds,
+  `sha-<short-commit>`. The target repository is set with the `_GAR_REPOSITORY` substitution.
 - Dependabot opens weekly update PRs against `develop` for the Python packages in `uv.lock`, the
   Docker base image and the GitHub Actions used by the workflows. Minor and patch Python updates
   are grouped into one PR.
 - A Dependency Audit workflow runs `pip-audit` on the exact versions in `uv.lock` on every push and
   pull request to `main` and `develop`, and weekly, and fails when any of them has a known
   vulnerability.
+
+### Security
+- `http-client.private.env.json`, the JetBrains HTTP Client's private environment file, is now
+  ignored by git and Docker, so its credentials can't be committed or copied into the image.
 
 ## [0.12.1] - 2026-11-17
 
