@@ -8,6 +8,8 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-07
+
 ### Fixed
 - Tickets created with `POST /tickets` now show their subject in osTicket. The subject was stored
   only as the first message's title, but osTicket reads it from the "Ticket Details" form: it is
