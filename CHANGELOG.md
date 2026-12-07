@@ -8,6 +8,17 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-07
+
+### Fixed
+- Tickets created with `POST /tickets` now show their subject in osTicket. The subject was stored
+  only as the first message's title, but osTicket reads it from the "Ticket Details" form: it is
+  now also saved as that form's `subject` answer (`ost_form_entry` + `ost_form_entry_values`)
+  and in `ost_ticket__cdata`, which the ticket lists read, when that table exists. The form and
+  field are found by type and name. Without a Ticket Details form with a `subject` field, the
+  ticket is still created (with a warning in the log), as before. Tickets created earlier are
+  not changed: set their subject by editing the ticket in osTicket.
+
 ## [0.13.0] - 2026-12-04
 
 ### Added

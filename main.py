@@ -169,7 +169,7 @@ async def verify_token(x_api_key: str = Header(...)):
             raise HTTPException(status_code=403, detail="API Key is not active")
 
 app = FastAPI(
-    title="osTicket Ultimate Python API", version="0.13.0", lifespan=lifespan
+    title="osTicket Ultimate Python API", version="0.14.0", lifespan=lifespan
 )
 
 
@@ -1197,11 +1197,58 @@ def create_ticket(ticket: TicketCreate):
                               """), {"thid": thid, "title": ticket.subject, "body": ticket.message, "p": "API",
                                      "source": ticket.source or ""}).lastrowid
 
+            _save_ticket_subject(conn, tid, ticket.subject)
+
             return {"ticket_id": tid, "number": t_num, "thread_id": thid, "entry_id": entry_id}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail="An internal error occurred while creating the ticket.") from e
+
+
+def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
+    """
+    Store a new ticket's subject where osTicket reads it.
+
+    The subject is a field of the built-in "Ticket Details" form (`ost_form.type = 'T'`, field
+    name `subject`): the ticket view reads it from that form's entry for the ticket
+    (`ost_form_entry` + `ost_form_entry_values`), and the ticket lists and search read
+    `ost_ticket__cdata`, a table osTicket builds from those answers. The first thread entry's
+    title alone is not enough: osTicket then shows the ticket without a subject.
+
+    The form and field are looked up by type and name, never by id (ids differ per install).
+    `ost_ticket__cdata` is written only if it exists with a `subject` column; osTicket creates
+    it on demand and fills it from the form entries when it does.
+    """
+    field = conn.execute(text("""
+        SELECT f.id AS form_id, ff.id AS field_id
+        FROM ost_form f
+        JOIN ost_form_field ff ON ff.form_id = f.id AND ff.name = 'subject'
+        WHERE f.type = 'T'
+        ORDER BY f.id
+        LIMIT 1
+    """)).mappings().first()
+    if not field:
+        logger.warning("Ticket %s: no 'subject' field in osTicket's Ticket Details form; "
+                       "the subject is stored only as the first message's title", ticket_id)
+        return
+
+    form_entry_id = conn.execute(text("""
+        INSERT INTO ost_form_entry (form_id, object_id, object_type, sort, created, updated)
+        VALUES (:form_id, :tid, 'T', 1, NOW(), NOW())
+    """), {"form_id": field["form_id"], "tid": ticket_id}).lastrowid
+    conn.execute(text("INSERT INTO ost_form_entry_values (entry_id, field_id, value) VALUES (:eid, :fid, :subject)"),
+                 {"eid": form_entry_id, "fid": field["field_id"], "subject": subject})
+
+    has_cdata = conn.execute(text("""
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND table_name = 'ost_ticket__cdata' AND column_name = 'subject'
+    """)).first()
+    if has_cdata:
+        conn.execute(text("""
+            INSERT INTO ost_ticket__cdata (ticket_id, subject) VALUES (:tid, :subject)
+            ON DUPLICATE KEY UPDATE subject = VALUES(subject)
+        """), {"tid": ticket_id, "subject": subject})
 
 
 def _generate_ticket_number(conn) -> str:
