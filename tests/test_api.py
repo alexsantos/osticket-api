@@ -368,6 +368,81 @@ def test_create_and_get_ticket(client: TestClient, db_conn):
     assert get_response.json()["number"] == "GCE-000001"
 
 
+def _setup_ticket_creation(db_conn, with_details_form: bool = True) -> tuple:
+    """Minimal data to create a ticket; optionally osTicket's Ticket Details form (type 'T')
+    with its `subject` field. Returns (user_id, api_key, subject_field_id)."""
+    with db_conn.begin():
+        db_conn.execute(text("INSERT INTO ost_ticket_status (id, name, state, mode, flags, properties, created, updated) VALUES (1, 'Open', 'open', 3, 0, '{}', NOW(), NOW())"))
+        db_conn.execute(text("INSERT INTO ost_sequence (id, name, next, updated) VALUES (1, 'ticket_number', 0, NOW())"))
+        db_conn.execute(text("INSERT INTO ost_config (`key`, `value`, namespace, updated) VALUES ('ticket_sequence_id', '1', 'core', NOW())"))
+        user_id = db_conn.execute(text("INSERT INTO ost_user (org_id, name, created, updated, default_email_id) VALUES (0, 'Test User', NOW(), NOW(), 0)")).lastrowid
+        api_key = "my-secret-test-key"
+        db_conn.execute(text("INSERT INTO ost_api_key (isactive, ipaddr, apikey, created, updated) VALUES (1, 'testclient', :apikey, NOW(), NOW())"), {"apikey": api_key})
+        field_id = None
+        if with_details_form:
+            # A contact form first, so the Ticket Details form doesn't get id 1 by chance.
+            db_conn.execute(text("INSERT INTO ost_form (type, title, created, updated) VALUES ('U', 'Contact Information', NOW(), NOW())"))
+            form_id = db_conn.execute(text("INSERT INTO ost_form (type, title, created, updated) VALUES ('T', 'Ticket Details', NOW(), NOW())")).lastrowid
+            field_id = db_conn.execute(text("INSERT INTO ost_form_field (form_id, label, name, type, sort, created, updated) VALUES (:fid, 'Issue Summary', 'subject', 'text', 1, NOW(), NOW())"), {"fid": form_id}).lastrowid
+            db_conn.execute(text("INSERT INTO ost_form_field (form_id, label, name, type, sort, created, updated) VALUES (:fid, 'Priority Level', 'priority', 'priority', 2, NOW(), NOW())"), {"fid": form_id})
+    return user_id, api_key, field_id
+
+
+def _subject_answers(db_conn, ticket_id: int) -> list:
+    with db_conn.begin():  # ends the read transaction: the teardown needs to begin its own
+        return db_conn.execute(text("""
+            SELECT fe.form_id, fev.field_id, fev.value FROM ost_form_entry fe
+            JOIN ost_form_entry_values fev ON fev.entry_id = fe.id
+            WHERE fe.object_type = 'T' AND fe.object_id = :tid
+        """), {"tid": ticket_id}).all()
+
+
+def test_create_ticket_stores_subject_in_ticket_details(client: TestClient, db_conn):
+    """osTicket shows the subject from the Ticket Details form and lists it from ost_ticket__cdata,
+    not from the first thread entry's title: creating a ticket must fill both."""
+    db_conn.execute(text("CREATE TABLE IF NOT EXISTS ost_ticket__cdata (ticket_id int(11) unsigned NOT NULL, subject mediumtext, priority mediumtext, PRIMARY KEY (ticket_id))"))
+    db_conn.commit()
+    try:
+        user_id, api_key, field_id = _setup_ticket_creation(db_conn)
+        response = client.post("/tickets", headers={"X-API-Key": api_key},
+                               json={"user_id": user_id, "subject": "Agenda indisponível", "message": "Corpo"})
+        assert response.status_code == 200
+        ticket_id = response.json()["ticket_id"]
+
+        answers = _subject_answers(db_conn, ticket_id)
+        assert [(a.field_id, a.value) for a in answers] == [(field_id, "Agenda indisponível")]
+        cdata = db_conn.execute(text("SELECT subject, priority FROM ost_ticket__cdata WHERE ticket_id = :tid"), {"tid": ticket_id}).one()
+        assert (cdata.subject, cdata.priority) == ("Agenda indisponível", None)
+
+        # The API's own reads keep using the first message's title.
+        assert client.get(f"/tickets/{ticket_id}", headers={"X-API-Key": api_key}).json()["subject"] == "Agenda indisponível"
+    finally:
+        db_conn.rollback()
+        db_conn.execute(text("DROP TABLE IF EXISTS ost_ticket__cdata"))
+        db_conn.commit()
+
+
+def test_create_ticket_subject_without_cdata_table(client: TestClient, db_conn):
+    """osTicket creates ost_ticket__cdata on demand; when it doesn't exist yet, the form entry is enough."""
+    user_id, api_key, field_id = _setup_ticket_creation(db_conn)
+    response = client.post("/tickets", headers={"X-API-Key": api_key},
+                           json={"user_id": user_id, "subject": "Sem cdata", "message": "Corpo"})
+    assert response.status_code == 200
+    answers = _subject_answers(db_conn, response.json()["ticket_id"])
+    assert [(a.field_id, a.value) for a in answers] == [(field_id, "Sem cdata")]
+
+
+def test_create_ticket_without_ticket_details_form(client: TestClient, db_conn):
+    """No Ticket Details form (or no subject field): the ticket is still created, subject only as the title."""
+    user_id, api_key, _ = _setup_ticket_creation(db_conn, with_details_form=False)
+    response = client.post("/tickets", headers={"X-API-Key": api_key},
+                           json={"user_id": user_id, "subject": "Só título", "message": "Corpo"})
+    assert response.status_code == 200
+    ticket_id = response.json()["ticket_id"]
+    assert _subject_answers(db_conn, ticket_id) == []
+    assert client.get(f"/tickets/{ticket_id}", headers={"X-API-Key": api_key}).json()["subject"] == "Só título"
+
+
 def test_create_ticket_with_seq_format(client: TestClient, db_conn):
     with db_conn.begin():
         db_conn.execute(text("INSERT INTO ost_department (id, name, signature, ispublic, created, updated) VALUES (1, 'Test Department', 'Test Signature', 1, NOW(), NOW())"))
