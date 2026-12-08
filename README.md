@@ -337,7 +337,7 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
         -   `502` if the file is stored outside the database and could not be fetched from osTicket (the fallback is not configured, or the fetch failed).
 
 -   **POST /tickets**
-    -   **Description:** Creates a new ticket. The `subject` is stored where osTicket shows it (the "Ticket Details" form's `subject` field, and `ost_ticket__cdata` for the ticket lists when that table exists) and as the first message's title.
+    -   **Description:** Creates a new ticket. The `subject` is stored where osTicket shows it (the "Ticket Details" form's `subject` field, and `ost_ticket__cdata` for the ticket lists when that table exists) and as the first message's title. The ticket number is generated as osTicket does: with the help topic's own sequence and format when the topic has custom numbering, otherwise the system's (Admin Panel → Settings → Tickets; random digits when the sequence is "Random" or doesn't exist), skipping numbers already in use.
     -   **Request Body:**
         ```json
         {
