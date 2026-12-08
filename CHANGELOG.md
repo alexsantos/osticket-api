@@ -8,6 +8,17 @@ release's tag.
 
 ## [Unreleased]
 
+### Fixed
+- Ticket numbers from `POST /tickets` no longer come out wrong when osTicket doesn't number
+  tickets from the configured sequence. The number was read with `LAST_INSERT_ID()` after
+  advancing the sequence; when that sequence row didn't exist (osTicket's "Random" numbering, or
+  a deleted sequence), MySQL returned the id of the connection's last insert instead, such as the
+  e-mail address of a user created just before, so numbers jumped around and could repeat
+  existing ones. Numbers are now generated as osTicket does: a help topic with custom numbering
+  uses its own sequence and format, other tickets the system's; random digits when the sequence
+  is "Random" or doesn't exist; the default format is `######`. A number already used by another
+  ticket is skipped (up to 100 attempts, then `500`). Tickets created earlier keep their numbers.
+
 ## [0.14.0] - 2026-12-07
 
 ### Fixed
