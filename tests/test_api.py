@@ -3,6 +3,7 @@ from sqlalchemy import text, exc
 import pytest
 import io
 import base64
+import re
 from datetime import datetime, timedelta
 
 from sqlalchemy.engine.base import Engine, Connection
@@ -467,6 +468,109 @@ def test_create_ticket_with_seq_format(client: TestClient, db_conn):
     create_response = client.post("/tickets", headers=headers, json=ticket_data)
     assert create_response.status_code == 200
     assert create_response.json()["number"] == "TICKET-1"
+
+
+def _setup_numbering(db_conn, sequence_id=None, number_format=None, sequences=()) -> tuple:
+    """Ticket-creation data plus numbering settings. `sequences`: (id, next) rows of ost_sequence.
+    Returns (user_id, headers)."""
+    user_id, api_key, _ = _setup_ticket_creation(db_conn, with_details_form=False)
+    with db_conn.begin():
+        db_conn.execute(text("DELETE FROM ost_sequence"))
+        db_conn.execute(text("DELETE FROM ost_config WHERE `key` IN ('ticket_sequence_id', 'ticket_number_format')"))
+        for seq_id, nxt in sequences:
+            db_conn.execute(text("INSERT INTO ost_sequence (id, name, next, updated) VALUES (:id, 'seq', :n, NOW())"),
+                            {"id": seq_id, "n": nxt})
+        if sequence_id is not None:
+            db_conn.execute(text("INSERT INTO ost_config (`key`, `value`, namespace, updated) VALUES ('ticket_sequence_id', :v, 'core', NOW())"),
+                            {"v": str(sequence_id)})
+        if number_format is not None:
+            db_conn.execute(text("INSERT INTO ost_config (`key`, `value`, namespace, updated) VALUES ('ticket_number_format', :v, 'core', NOW())"),
+                            {"v": number_format})
+    return user_id, {"X-API-Key": api_key}
+
+
+def _create(client, headers, user_id, topic_id=None) -> str:
+    body = {"user_id": user_id, "subject": "S", "message": "M"}
+    if topic_id is not None:
+        body["topic_id"] = topic_id
+    response = client.post("/tickets", headers=headers, json=body)
+    assert response.status_code == 200, response.text
+    return response.json()["number"]
+
+
+def test_ticket_number_random_when_no_sequence(client: TestClient, db_conn):
+    """osTicket's "Random" numbering (ticket_sequence_id 0): random digits in the format. Before,
+    the number came from LAST_INSERT_ID(), i.e. the id of whatever the connection inserted last."""
+    user_id, headers = _setup_numbering(db_conn, sequence_id=0, number_format="HD-######")
+    numbers = {_create(client, headers, user_id) for _ in range(5)}
+    assert len(numbers) == 5
+    assert all(re.fullmatch(r"HD-\d{6}", n) for n in numbers), numbers
+
+
+def test_ticket_number_random_when_sequence_missing(client: TestClient, db_conn):
+    """A configured sequence that doesn't exist falls back to random numbers, as in osTicket."""
+    user_id, headers = _setup_numbering(db_conn, sequence_id=7, number_format="########")
+    numbers = {_create(client, headers, user_id) for _ in range(3)}
+    assert len(numbers) == 3
+    assert all(re.fullmatch(r"\d{8}", n) for n in numbers), numbers
+
+
+def test_ticket_number_default_format_is_six_digits(client: TestClient, db_conn):
+    user_id, headers = _setup_numbering(db_conn, sequence_id=1, sequences=[(1, 41)])
+    assert _create(client, headers, user_id) == "000042"
+
+
+def test_ticket_number_uses_help_topic_custom_numbering(client: TestClient, db_conn):
+    """A help topic with custom numbering (flag 0x1) uses its own sequence and format; other
+    topics use the system's."""
+    user_id, headers = _setup_numbering(db_conn, sequence_id=1, number_format="SYS-####",
+                                        sequences=[(1, 0), (2, 499)])
+    with db_conn.begin():
+        db_conn.execute(text("INSERT INTO ost_help_topic (topic_id, ispublic, noautoresp, topic, created, updated, flags, sequence_id, number_format) "
+                             "VALUES (33, 1, 0, 'Custom', NOW(), NOW(), 1, 2, 'DGC-#####')"))
+        db_conn.execute(text("INSERT INTO ost_help_topic (topic_id, ispublic, noautoresp, topic, created, updated, flags, sequence_id, number_format) "
+                             "VALUES (34, 1, 0, 'Flag off', NOW(), NOW(), 0, 2, 'DGC-#####')"))
+        db_conn.execute(text("INSERT INTO ost_help_topic (topic_id, ispublic, noautoresp, topic, created, updated, flags, sequence_id, number_format) "
+                             "VALUES (35, 1, 0, 'Custom random', NOW(), NOW(), 1, 0, NULL)"))
+    assert _create(client, headers, user_id, topic_id=33) == "DGC-00500"
+    assert _create(client, headers, user_id, topic_id=34) == "SYS-0001"
+    assert _create(client, headers, user_id) == "SYS-0002"
+    assert re.fullmatch(r"\d{6}", _create(client, headers, user_id, topic_id=35))
+    assert _create(client, headers, user_id, topic_id=33) == "DGC-00501"
+
+
+def test_ticket_number_skips_numbers_in_use(client: TestClient, db_conn):
+    """Numbers already taken (by osTicket itself or another client) are skipped."""
+    user_id, headers = _setup_numbering(db_conn, sequence_id=1, number_format="######", sequences=[(1, 0)])
+    with db_conn.begin():
+        for number in ("000001", "000002"):
+            db_conn.execute(text("INSERT INTO ost_ticket (number, user_id, dept_id, topic_id, status_id, created, updated) "
+                                 "VALUES (:n, :u, 1, 1, 1, NOW(), NOW())"), {"n": number, "u": user_id})
+    assert _create(client, headers, user_id) == "000003"
+
+
+def test_ticket_number_random_retries_on_collision(client: TestClient, db_conn, monkeypatch):
+    import main as main_module
+    user_id, headers = _setup_numbering(db_conn, sequence_id=0, number_format="######")
+    with db_conn.begin():
+        db_conn.execute(text("INSERT INTO ost_ticket (number, user_id, dept_id, topic_id, status_id, created, updated) "
+                             "VALUES ('000123', :u, 1, 1, 1, NOW(), NOW())"), {"u": user_id})
+    draws = iter([123, 123, 456])
+    monkeypatch.setattr(main_module, "_random_value", lambda fmt: next(draws))
+    assert _create(client, headers, user_id) == "000456"
+
+
+def test_ticket_number_gives_up_after_max_attempts(client: TestClient, db_conn, monkeypatch):
+    import main as main_module
+    user_id, headers = _setup_numbering(db_conn, sequence_id=0, number_format="######")
+    with db_conn.begin():
+        db_conn.execute(text("INSERT INTO ost_ticket (number, user_id, dept_id, topic_id, status_id, created, updated) "
+                             "VALUES ('000123', :u, 1, 1, 1, NOW(), NOW())"), {"u": user_id})
+    monkeypatch.setattr(main_module, "_random_value", lambda fmt: 123)
+    response = client.post("/tickets", headers=headers, json={"user_id": user_id, "subject": "S", "message": "M"})
+    assert response.status_code == 500
+    assert db_conn.execute(text("SELECT COUNT(*) FROM ost_ticket")).scalar() == 1
+    db_conn.rollback()
 
 
 def test_create_ticket_invalid_user(client: TestClient, db_conn):

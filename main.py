@@ -2,6 +2,8 @@ import base64
 import hashlib
 import logging
 import os
+import re
+import secrets
 from datetime import datetime
 from typing import Iterator, List, Optional, Tuple
 import json
@@ -1160,7 +1162,8 @@ def create_ticket(ticket: TicketCreate):
     Create a new ticket in the system.
 
     This endpoint creates a new ticket, its initial thread entry, and assigns it a ticket number
-    based on the sequence and format configured in the osTicket admin panel.
+    as osTicket does: the help topic's custom numbering if it has one, otherwise the system's
+    sequence (or random numbers) and format, skipping numbers already in use.
     It requires a valid `user_id` and will raise an error if the user does not exist.
     """
     try:
@@ -1173,9 +1176,8 @@ def create_ticket(ticket: TicketCreate):
 
             open_status_id = _get_status_id(conn, "open")
 
-            t_num = _generate_ticket_number(conn)
-
             insert_topic_id = ticket.topic_id if ticket.topic_id is not None else 1
+            t_num = _generate_ticket_number(conn, insert_topic_id)
             insert_dept_id = ticket.dept_id if ticket.dept_id is not None else 1
 
             # COALESCE keeps osTicket's column default ('Other') when no source is given.
@@ -1251,46 +1253,97 @@ def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
         """), {"tid": ticket_id, "subject": subject})
 
 
-def _generate_ticket_number(conn) -> str:
+# osTicket's help-topic flag "use a custom ticket number format/sequence" (Topic::FLAG_CUSTOM_NUMBERS).
+TOPIC_FLAG_CUSTOM_NUMBERS = 0x0001
+DEFAULT_TICKET_NUMBER_FORMAT = "######"  # osTicket's default: six digits
+TICKET_NUMBER_ATTEMPTS = 100
+
+
+def _ticket_numbering(conn, topic_id: Optional[int]) -> Tuple[int, str]:
     """
-    Generates the next ticket number based on osTicket's sequence and format settings.
+    The sequence id and number format osTicket would use for a new ticket in this help topic.
+
+    As in osTicket (`Topic::getNewTicketNumber`, `Config::getNewTicketNumber`): a help topic with
+    custom numbering uses its own `sequence_id` and `number_format`; any other ticket uses the
+    `ticket_sequence_id` and `ticket_number_format` settings. Sequence id 0 means random numbers.
     """
-    # --- Get osTicket Numbering Configuration ---
-    config_query = text(
-        "SELECT `key`, `value` FROM `ost_config` WHERE `key` IN ('ticket_sequence_id', 'ticket_number_format')")
-    config_res = conn.execute(config_query).mappings().all()
-    config = {row['key']: row['value'] for row in config_res}
+    if topic_id is not None:
+        topic = conn.execute(text("SELECT flags, sequence_id, number_format FROM ost_help_topic WHERE topic_id = :id"),
+                             {"id": topic_id}).mappings().first()
+        if topic and int(topic["flags"] or 0) & TOPIC_FLAG_CUSTOM_NUMBERS:
+            return int(topic["sequence_id"] or 0), topic["number_format"] or DEFAULT_TICKET_NUMBER_FORMAT
 
-    sequence_id = config.get('ticket_sequence_id', 1)
-    number_format = config.get('ticket_number_format', '%SEQ')
+    config = dict(conn.execute(text(
+        "SELECT `key`, `value` FROM ost_config WHERE namespace = 'core' "
+        "AND `key` IN ('ticket_sequence_id', 'ticket_number_format')")).all())
+    try:
+        sequence_id = int(config.get("ticket_sequence_id") or 0)
+    except ValueError:
+        sequence_id = 0
+    return sequence_id, config.get("ticket_number_format") or DEFAULT_TICKET_NUMBER_FORMAT
 
-    # --- Get the Next Value from the Sequence ---
-    # Lock by id then update by id to avoid a name-lookup round-trip
-    conn.execute(text("SELECT id FROM ost_sequence WHERE id = :id FOR UPDATE"), {"id": sequence_id})
-    conn.execute(text("UPDATE ost_sequence SET next = LAST_INSERT_ID(next + 1) WHERE id = :id"), {"id": sequence_id})
-    next_seq = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
 
-    # --- Format the Number Based on the Mask ---
+def _next_sequence_value(conn, sequence_id: int) -> Optional[int]:
+    """Advance a sequence and return its new value, or None if the sequence doesn't exist.
+
+    The row is locked until the ticket's transaction ends, so concurrent requests get different
+    values. Never relies on LAST_INSERT_ID(): when the UPDATE matched no row it silently returned
+    the id of the connection's last insert (e.g. the user just created) as the "sequence" value.
+    """
+    row = conn.execute(text("SELECT `next`, `increment` FROM ost_sequence WHERE id = :id FOR UPDATE"),
+                       {"id": sequence_id}).mappings().first()
+    if row is None:
+        return None
+    value = int(row["next"]) + int(row["increment"] or 1)
+    conn.execute(text("UPDATE ost_sequence SET `next` = :v, updated = NOW() WHERE id = :id"),
+                 {"v": value, "id": sequence_id})
+    return value
+
+
+def _random_value(number_format: str) -> int:
+    """A random number with as many digits as the format has '#' (osTicket's RandomSequence)."""
+    digits = number_format.count("#") or len(DEFAULT_TICKET_NUMBER_FORMAT)
+    return secrets.randbelow(10 ** digits - 1) + 1
+
+
+def _format_ticket_number(number_format: str, value: int, now: datetime) -> str:
+    """
+    Apply a number format: each run of '#' becomes the value, zero-padded to the run's length
+    (as osTicket does). `%SEQ` (the value, unpadded) and the date codes `%Y`, `%y`, `%m`, `%d`
+    are also replaced; osTicket itself doesn't use them.
+    """
+    number = number_format
+    for code, fmt in (("%Y", "%Y"), ("%y", "%y"), ("%m", "%m"), ("%d", "%d")):
+        number = number.replace(code, now.strftime(fmt))
+    number = number.replace("%SEQ", str(value))
+    return re.sub(r"#+", lambda m: str(value).zfill(len(m.group(0))), number)
+
+
+def _generate_ticket_number(conn, topic_id: Optional[int] = None) -> str:
+    """
+    The number for a new ticket, generated the way osTicket does:
+
+    - the help topic's own sequence and format when it has custom numbering, otherwise the
+      system's (`ticket_sequence_id`, `ticket_number_format`; default format `######`);
+    - sequence id 0 (osTicket's "Random") or a sequence that doesn't exist: random digits;
+    - a number already used by another ticket is skipped (osTicket's
+      `Ticket::isTicketNumberUnique`): the sequence advances again or another random number is
+      drawn, up to TICKET_NUMBER_ATTEMPTS times.
+    """
+    sequence_id, number_format = _ticket_numbering(conn, topic_id)
     now = datetime.now()
-    mask = number_format
-
-    replacements = {
-        '%y': now.strftime('%y'),
-        '%Y': now.strftime('%Y'),
-        '%m': now.strftime('%m'),
-        '%d': now.strftime('%d'),
-    }
-    for key, value in replacements.items():
-        mask = mask.replace(key, value)
-
-    if '#' in mask:
-        num_hashes = mask.count('#')
-        mask = mask.replace('#' * num_hashes, str(next_seq).zfill(num_hashes))
-
-    if '%SEQ' in mask:
-        mask = mask.replace('%SEQ', str(next_seq))
-
-    return mask
+    for _ in range(TICKET_NUMBER_ATTEMPTS):
+        value = _next_sequence_value(conn, sequence_id) if sequence_id else None
+        if value is None:
+            if sequence_id:
+                logger.warning("Ticket number sequence %s does not exist; using a random number", sequence_id)
+                sequence_id = 0
+            value = _random_value(number_format)
+        number = _format_ticket_number(number_format, value, now)
+        taken = conn.execute(text("SELECT 1 FROM ost_ticket WHERE number = :n LIMIT 1"), {"n": number}).first()
+        if not taken:
+            return number
+    raise RuntimeError(f"No free ticket number after {TICKET_NUMBER_ATTEMPTS} attempts (format {number_format!r})")
 
 
 @app.post("/tickets/{ticket_id}/messages/{entry_id}/attachments", dependencies=[Depends(verify_token)], tags=["Tickets"],
