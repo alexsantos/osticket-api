@@ -8,6 +8,8 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-08
+
 ### Fixed
 - Ticket numbers from `POST /tickets` no longer come out wrong when osTicket doesn't number
   tickets from the configured sequence. The number was read with `LAST_INSERT_ID()` after
