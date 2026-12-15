@@ -23,6 +23,7 @@ To run this application, you need to configure the following environment variabl
 - `DB_HOST`: The hostname or IP address of the osTicket database server.
 - `DB_NAME`: The name of the osTicket database.
 - `DB_PORT`: The port of the osTicket database server. Defaults to `3306`.
+- `TABLE_PREFIX`: The prefix of osTicket's table names, as set by `TABLE_PREFIX` in osTicket's `include/ost-config.php`. Only letters, digits and underscores are allowed; anything else stops the API at startup. Defaults to `ost_` (also when left empty).
 
 ### Port
 
@@ -45,6 +46,12 @@ mariadb -h <DB_HOST> -u <admin_user> -p <DB_NAME> < sql/add_ticket_updated_index
 ```
 
 The script works on MariaDB 5.5+ and MySQL 5.5+ and is safe to run more than once. MariaDB 10.0+ and MySQL 5.6+ build the index without blocking reads or writes; on 5.5, writes to `ost_ticket` are blocked for the few seconds the build takes.
+
+The script names the tables with the default `ost_` prefix. If your installation uses another `TABLE_PREFIX`, substitute it before running the script, e.g. for `helpdesk_`:
+
+```bash
+sed 's/ost_ticket/helpdesk_ticket/g' sql/add_ticket_updated_index.sql | mariadb -h <DB_HOST> -u <admin_user> -p <DB_NAME>
+```
 
 ## API Keys
 
@@ -91,6 +98,7 @@ docker run -d -p 8080:8080 \
   -e DB_HOST="your_db_host" \
   -e DB_NAME="your_db_name" \
   -e DB_PORT="3306" \
+  -e TABLE_PREFIX="ost_" \
   -e PORT="8080" \
   -e MAX_UPLOAD_MB="10" \
   -e ROOT_PATH="/osticket-dop" \

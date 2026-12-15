@@ -1,10 +1,12 @@
+import re
 from datetime import datetime
 
 import pytest
 from unittest.mock import Mock
 from starlette.datastructures import URL, Headers
 from utils import make_url
-from main import _server_supports_json_functions
+import main as main_module
+from main import _server_supports_json_functions, _resolve_table_prefix, _sql
 from models import MessagesResponse, UserResponse
 
 
@@ -131,3 +133,46 @@ def test_user_response_tolerates_null_updated():
         updated=None,
     )
     assert row.updated is None
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_resolve_table_prefix_defaults_to_ost(value):
+    assert _resolve_table_prefix(value) == "ost_"
+
+
+def test_resolve_table_prefix_accepts_custom_prefix():
+    assert _resolve_table_prefix("helpdesk_") == "helpdesk_"
+    assert _resolve_table_prefix(" Desk2_ ") == "Desk2_"
+
+
+@pytest.mark.parametrize("value", ["ost-", "ost_;DROP TABLE x;", "ost`_", "o st_"])
+def test_resolve_table_prefix_rejects_unsafe_values(value):
+    with pytest.raises(ValueError, match="TABLE_PREFIX"):
+        _resolve_table_prefix(value)
+
+
+def test_sql_leaves_queries_alone_with_default_prefix(monkeypatch):
+    monkeypatch.setattr(main_module, "TABLE_PREFIX", "ost_")
+    assert _sql("SELECT id FROM ost_ticket").text == "SELECT id FROM ost_ticket"
+
+
+def test_sql_rewrites_table_prefix(monkeypatch):
+    monkeypatch.setattr(main_module, "TABLE_PREFIX", "hd_")
+    query = (
+        "SELECT `id` FROM `ost_api_key` k JOIN ost_ticket__cdata c ON c.ticket_id = k.id "
+        "WHERE table_name = 'ost_ticket__cdata' AND k.host_name = :host_name"
+    )
+    assert _sql(query).text == (
+        "SELECT `id` FROM `hd_api_key` k JOIN hd_ticket__cdata c ON c.ticket_id = k.id "
+        "WHERE table_name = 'hd_ticket__cdata' AND k.host_name = :host_name"
+    )
+
+
+def test_main_builds_every_query_through_sql_helper():
+    """
+    Guards TABLE_PREFIX support: a query built with a bare text() call would silently
+    keep hitting the `ost_` tables. Only _sql() itself may call text().
+    """
+    with open(main_module.__file__, encoding="utf-8") as f:
+        source = f.read()
+    assert re.findall(r"(?<![\w.`])text\((?!\))", source) == ["text("]

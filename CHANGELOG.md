@@ -8,6 +8,19 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-15
+
+### Added
+- `TABLE_PREFIX` environment variable for osTicket installations whose tables don't use the
+  default `ost_` prefix (osTicket's own `TABLE_PREFIX` setting). Defaults to `ost_`, so existing
+  deployments are unaffected. Only letters, digits and underscores are accepted; any other value
+  stops the API at startup.
+
+### Changed
+- Updated dependencies: FastAPI 0.168.1, SQLAlchemy 2.1.10, mysqlclient 2.3.2, Uvicorn 0.57.0 and
+  httpx2 2.18.1, plus their transitive dependencies. `pip-audit` reports no known
+  vulnerabilities in `uv.lock`.
+
 ## [0.15.0] - 2026-12-08
 
 ### Fixed
