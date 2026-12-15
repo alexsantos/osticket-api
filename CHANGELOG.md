@@ -8,6 +8,12 @@ release's tag.
 
 ## [Unreleased]
 
+### Added
+- `TABLE_PREFIX` environment variable for osTicket installations whose tables don't use the
+  default `ost_` prefix (osTicket's own `TABLE_PREFIX` setting). Defaults to `ost_`, so existing
+  deployments are unaffected. Only letters, digits and underscores are accepted; any other value
+  stops the API at startup.
+
 ## [0.15.0] - 2026-12-08
 
 ### Fixed

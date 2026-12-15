@@ -107,6 +107,28 @@ def test_list_departments(client: TestClient, db_conn):
     assert {d["name"] for d in departments} == {"Support", "Sales"}
 
 
+
+def test_custom_table_prefix(client: TestClient, db_conn, monkeypatch):
+    """With TABLE_PREFIX set, both the API-key check and the endpoint query read the prefixed tables."""
+    import main as main_module
+
+    with db_conn.begin():
+        db_conn.execute(text("CREATE TABLE alt_api_key LIKE ost_api_key"))
+        db_conn.execute(text("CREATE TABLE alt_department LIKE ost_department"))
+    try:
+        with db_conn.begin():
+            db_conn.execute(text("INSERT INTO alt_department (id, name, signature, ispublic, created, updated) VALUES (1, 'Prefixed', '', 1, NOW(), NOW())"))
+            db_conn.execute(text("INSERT INTO ost_department (id, name, signature, ispublic, created, updated) VALUES (1, 'Default', '', 1, NOW(), NOW())"))
+            db_conn.execute(text("INSERT INTO alt_api_key (isactive, ipaddr, apikey, created, updated) VALUES (1, 'testclient', 'alt-key', NOW(), NOW())"))
+        monkeypatch.setattr(main_module, "TABLE_PREFIX", "alt_")
+
+        response = client.get("/departments", headers={"X-API-Key": "alt-key"})
+        assert response.status_code == 200
+        assert [d["name"] for d in response.json()] == ["Prefixed"]
+    finally:
+        with db_conn.begin():
+            db_conn.execute(text("DROP TABLE IF EXISTS alt_api_key, alt_department"))
+
 def test_list_teams(client: TestClient, db_conn):
     with db_conn.begin():
         db_conn.execute(text("INSERT INTO ost_team (team_id, name, notes, created, updated) VALUES (1, 'Test Team', 'Team for testing', NOW(), NOW())"))

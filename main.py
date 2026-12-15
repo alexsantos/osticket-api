@@ -16,6 +16,7 @@ from fastapi import (Depends, FastAPI, File, Header, HTTPException, Query,
 from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy import bindparam, create_engine, text, event
 from sqlalchemy.engine import Engine, URL
+from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.exc import IntegrityError
 
 import osticket_client
@@ -33,6 +34,36 @@ MAX_UPLOAD_BYTES: int = MAX_UPLOAD_MB * 1024 * 1024
 
 engine: Optional[Engine] = None
 _supports_json_functions: Optional[bool] = None
+
+DEFAULT_TABLE_PREFIX = "ost_"
+TABLE_PREFIX: str = DEFAULT_TABLE_PREFIX
+_TABLE_PREFIX_RE = re.compile(r"[A-Za-z0-9_]+")
+_CANONICAL_PREFIX_RE = re.compile(r"\bost_")
+
+
+def _resolve_table_prefix(value: Optional[str]) -> str:
+    """
+    The osTicket table prefix (osTicket's own TABLE_PREFIX in ost-config.php).
+
+    Unset or blank falls back to `ost_`. The prefix is interpolated into SQL as part of
+    table names, which cannot be bound parameters, so anything but letters, digits and
+    underscores is rejected outright.
+    """
+    prefix = (value or "").strip() or DEFAULT_TABLE_PREFIX
+    if not _TABLE_PREFIX_RE.fullmatch(prefix):
+        raise ValueError("TABLE_PREFIX may only contain letters, digits and underscores.")
+    return prefix
+
+
+def _sql(query: str) -> TextClause:
+    """
+    Builds a SQLAlchemy text() clause, rewriting the canonical `ost_` table prefix used
+    throughout this module's SQL to the configured TABLE_PREFIX. Always use this instead
+    of text() for queries that touch osTicket tables.
+    """
+    if TABLE_PREFIX != DEFAULT_TABLE_PREFIX:
+        query = _CANONICAL_PREFIX_RE.sub(lambda _: TABLE_PREFIX, query)
+    return text(query)
 
 
 def _get_engine() -> Engine:
@@ -65,14 +96,14 @@ def _json_functions_supported(conn) -> bool:
     """Lazily detects and caches JSON function support for the connected server."""
     global _supports_json_functions
     if _supports_json_functions is None:
-        server_version = conn.execute(text("SELECT VERSION()")).scalar_one()
+        server_version = conn.execute(_sql("SELECT VERSION()")).scalar_one()
         _supports_json_functions = _server_supports_json_functions(server_version)
     return _supports_json_functions
 
 
 def _get_status_id(conn, state: str) -> int:
     status_id = conn.execute(
-        text("SELECT id FROM ost_ticket_status WHERE state = :state LIMIT 1"),
+        _sql("SELECT id FROM ost_ticket_status WHERE state = :state LIMIT 1"),
         {"state": state}
     ).scalar_one_or_none()
     if not status_id:
@@ -104,10 +135,12 @@ async def lifespan(_app: FastAPI):
     On shutdown, it disposes of the database connection pool.
     """
     # This code runs on startup
-    global engine, MAX_UPLOAD_MB, MAX_UPLOAD_BYTES
+    global engine, MAX_UPLOAD_MB, MAX_UPLOAD_BYTES, TABLE_PREFIX
 
     MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "10"))
     MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+
+    TABLE_PREFIX = _resolve_table_prefix(os.getenv("TABLE_PREFIX"))
 
     db_user = os.getenv("DB_USER")
     db_password = os.getenv("DB_PASSWORD")
@@ -161,7 +194,7 @@ async def verify_token(x_api_key: str = Header(...)):
     Raises an HTTPException with status 401 or 403 if validation fails.
     """
     with _get_engine().connect() as conn:
-        query = text("SELECT `id`, `apikey`, `isactive` FROM `ost_api_key` WHERE `apikey` = :apikey")
+        query = _sql("SELECT `id`, `apikey`, `isactive` FROM `ost_api_key` WHERE `apikey` = :apikey")
         result = conn.execute(query, {"apikey": x_api_key}).mappings().first()
 
         if not result:
@@ -192,7 +225,7 @@ def health_check():
     """
     try:
         with _get_engine().connect() as conn:
-            conn.execute(text("SELECT 1"))
+            conn.execute(_sql("SELECT 1"))
         return {"status": "ok", "database": "ok"}
     except Exception as e:
         logger.warning("Health check: database unreachable: %s", e)
@@ -210,7 +243,7 @@ def _help_topic_has_isactive(conn) -> bool:
     Older osTicket schemas track topic status in `ost_help_topic.isactive`; newer ones dropped
     that column and use the FLAG_ACTIVE bit in `flags` instead.
     """
-    return conn.execute(text("SHOW COLUMNS FROM ost_help_topic LIKE 'isactive'")).first() is not None
+    return conn.execute(_sql("SHOW COLUMNS FROM ost_help_topic LIKE 'isactive'")).first() is not None
 
 
 @app.get("/topics", dependencies=[Depends(verify_token)], tags=["Listings"], response_model=List[TopicResponse])
@@ -221,7 +254,7 @@ def list_help_topics():
             active_clause = "isactive = 1"
         else:
             active_clause = f"(flags & {TOPIC_FLAG_ACTIVE}) != 0"
-        query = text(f"SELECT topic_id, topic, ispublic FROM ost_help_topic WHERE {active_clause} ORDER BY topic ASC")
+        query = _sql(f"SELECT topic_id, topic, ispublic FROM ost_help_topic WHERE {active_clause} ORDER BY topic ASC")
         results = conn.execute(query).mappings().all()
         return [dict(row) for row in results]
 
@@ -231,7 +264,7 @@ def list_help_topics():
 def list_departments():
     """Lists available Departments (e.g., Support, Finance)."""
     with _get_engine().connect() as conn:
-        query = text("SELECT id, name FROM ost_department ORDER BY name ASC")
+        query = _sql("SELECT id, name FROM ost_department ORDER BY name ASC")
         results = conn.execute(query).mappings().all()
         return [dict(row) for row in results]
 
@@ -241,7 +274,7 @@ def list_departments():
 def list_teams():
     """Lists available Teams."""
     with _get_engine().connect() as conn:
-        query = text("SELECT team_id, name FROM ost_team ORDER BY name ASC")
+        query = _sql("SELECT team_id, name FROM ost_team ORDER BY name ASC")
         results = conn.execute(query).mappings().all()
         return [dict(row) for row in results]
 
@@ -250,7 +283,7 @@ def list_teams():
 def list_statuses():
     """Lists ticket Statuses (e.g., Open, Closed, Resolved)."""
     with _get_engine().connect() as conn:
-        query = text("SELECT id, name, state FROM ost_ticket_status ORDER BY sort ASC")
+        query = _sql("SELECT id, name, state FROM ost_ticket_status ORDER BY sort ASC")
         results = conn.execute(query).mappings().all()
         return [dict(row) for row in results]
 
@@ -291,7 +324,7 @@ def list_users(
             LEFT JOIN ost_user_email ue ON u.id = ue.user_id
             {where_clause}
         """
-        total_records = conn.execute(text(count_sql), params).scalar_one()
+        total_records = conn.execute(_sql(count_sql), params).scalar_one()
 
         params["limit"] = limit
         params["offset"] = offset
@@ -303,7 +336,7 @@ def list_users(
             ORDER BY u.created DESC, u.id DESC
             LIMIT :limit OFFSET :offset
         """
-        results = conn.execute(text(data_sql), params).mappings().all()
+        results = conn.execute(_sql(data_sql), params).mappings().all()
 
         next_url, prev_url = build_pagination_urls(request, limit, offset, total_records)
 
@@ -331,7 +364,7 @@ def get_user(user_id: int):
                          LEFT JOIN ost_user_email ue ON u.id = ue.user_id
                 WHERE u.id = :user_id
                 """
-        result = conn.execute(text(query), {"user_id": user_id}).mappings().first()
+        result = conn.execute(_sql(query), {"user_id": user_id}).mappings().first()
         if not result:
             raise HTTPException(status_code=404, detail="User not found")
         return dict(result)
@@ -349,23 +382,23 @@ def create_user(user: UserCreate):
     name = user.name.strip()
     try:
         with _get_engine().begin() as conn:
-            existing = conn.execute(text("SELECT user_id FROM ost_user_email WHERE address = :email"),
+            existing = conn.execute(_sql("SELECT user_id FROM ost_user_email WHERE address = :email"),
                                     {"email": email}).scalar_one_or_none()
             if existing is not None:
                 raise HTTPException(status_code=409,
                                     detail={"message": "A user with this email already exists.",
                                             "user_id": existing})
 
-            user_id = conn.execute(text("""
+            user_id = conn.execute(_sql("""
                 INSERT INTO ost_user (org_id, default_email_id, status, name, created, updated)
                 VALUES (0, 0, 0, :name, NOW(), NOW())
                 """), {"name": name}).lastrowid
-            email_id = conn.execute(text("INSERT INTO ost_user_email (user_id, flags, address) VALUES (:uid, 0, :email)"),
+            email_id = conn.execute(_sql("INSERT INTO ost_user_email (user_id, flags, address) VALUES (:uid, 0, :email)"),
                                     {"uid": user_id, "email": email}).lastrowid
-            conn.execute(text("UPDATE ost_user SET default_email_id = :eid WHERE id = :uid"),
+            conn.execute(_sql("UPDATE ost_user SET default_email_id = :eid WHERE id = :uid"),
                          {"eid": email_id, "uid": user_id})
 
-            row = conn.execute(text("""
+            row = conn.execute(_sql("""
                 SELECT u.id, u.name, ue.address AS email, u.created, u.updated
                 FROM ost_user u JOIN ost_user_email ue ON ue.id = u.default_email_id
                 WHERE u.id = :uid
@@ -470,7 +503,7 @@ def _attach_custom_fields(conn, items: List[dict]):
     ticket_ids = list({item['ticket_id'] for item in items})
     if not ticket_ids:
         return
-    custom_fields_query = text("""
+    custom_fields_query = _sql("""
         SELECT
             fe.object_id as ticket_id,
             ff.name,
@@ -549,7 +582,7 @@ def list_tickets(
             {where_clause}
         """
 
-        total_records = conn.execute(text(count_sql), params).scalar_one()
+        total_records = conn.execute(_sql(count_sql), params).scalar_one()
 
         # Deferred join: the inner query applies the filters and picks only the
         # requested page of (ticket, email) rows, so the display joins - notably
@@ -611,7 +644,7 @@ def list_tickets(
 
         params["limit"] = limit
         params["offset"] = offset
-        results = conn.execute(text(data_sql), params).mappings().all()
+        results = conn.execute(_sql(data_sql), params).mappings().all()
 
         # --- Fetch and Attach Custom Fields ---
         final_items = [dict(r) for r in results]
@@ -702,11 +735,11 @@ def _export_ticket_batches(where_clauses: List[str], params: dict, custom_field_
     while True:
         with _get_engine().connect() as conn:
             ticket_ids = conn.execute(
-                text(ids_sql), {**params, "after_id": after_id, "batch_size": EXPORT_BATCH_SIZE}
+                _sql(ids_sql), {**params, "after_id": after_id, "batch_size": EXPORT_BATCH_SIZE}
             ).scalars().all()
             if not ticket_ids:
                 return
-            results = conn.execute(text(data_sql), {"ticket_ids": tuple(ticket_ids)}).mappings().all()
+            results = conn.execute(_sql(data_sql), {"ticket_ids": tuple(ticket_ids)}).mappings().all()
             items = [dict(r) for r in results]
             _attach_custom_fields(conn, items)
 
@@ -763,7 +796,7 @@ def export_tickets(
 
 
 def _query_ticket_messages(conn, ticket_ids: List[int]):
-    query = text("""
+    query = _sql("""
             SELECT t.ticket_id,
                    te.thread_id,
                    te.id as entry_id,
@@ -842,7 +875,7 @@ def _query_ticket_attachments(conn, ticket_ids: List[int]) -> List[Tuple[dict, O
     file_key and file_hash are kept out of the attachment dict: they are not part of the
     response, only needed to fetch the content through the osTicket fallback.
     """
-    query = text("""
+    query = _sql("""
             SELECT t.ticket_id,
                    a.id AS attachment_id,
                    a.file_id,
@@ -884,7 +917,7 @@ def _load_attachment_content(conn, attachment: dict, file_key: Optional[str],
                              file_hash: Optional[str]) -> Optional[bytes]:
     """The attachment's file bytes, from ost_file_chunk or the osTicket fallback; None if unavailable."""
     chunks = conn.execute(
-        text("SELECT filedata FROM ost_file_chunk WHERE file_id = :file_id ORDER BY chunk_id ASC"),
+        _sql("SELECT filedata FROM ost_file_chunk WHERE file_id = :file_id ORDER BY chunk_id ASC"),
         {"file_id": attachment["file_id"]},
     ).scalars().all()
     chunks = [c for c in chunks if c is not None]
@@ -1006,7 +1039,7 @@ def _stream_file_chunks(file_id: int, chunk_ids: List[int]) -> Iterator[bytes]:
     for chunk_id in chunk_ids:
         with _get_engine().connect() as conn:
             data = conn.execute(
-                text("SELECT filedata FROM ost_file_chunk WHERE file_id = :file_id AND chunk_id = :chunk_id"),
+                _sql("SELECT filedata FROM ost_file_chunk WHERE file_id = :file_id AND chunk_id = :chunk_id"),
                 {"file_id": file_id, "chunk_id": chunk_id},
             ).scalar_one_or_none()
         if data:
@@ -1045,7 +1078,7 @@ def get_attachment_content(attachment_id: int):
     connection is cut instead, which HTTP clients report as an incomplete response.
     """
     with _get_engine().connect() as conn:
-        row = conn.execute(text("""
+        row = conn.execute(_sql("""
             SELECT a.id AS attachment_id, a.file_id, f.name, f.type,
                    f.`key` AS file_key, f.signature AS file_hash
             FROM ost_attachment a
@@ -1057,7 +1090,7 @@ def get_attachment_content(attachment_id: int):
         if row is None:
             raise HTTPException(status_code=404, detail="Attachment not found")
         chunk_ids = conn.execute(
-            text("SELECT chunk_id FROM ost_file_chunk WHERE file_id = :file_id ORDER BY chunk_id ASC"),
+            _sql("SELECT chunk_id FROM ost_file_chunk WHERE file_id = :file_id ORDER BY chunk_id ASC"),
             {"file_id": row["file_id"]},
         ).scalars().all()
 
@@ -1125,14 +1158,14 @@ def get_ticket(ticket_id: int):
                          LEFT JOIN ost_team team ON t.team_id = team.team_id
                 WHERE t.ticket_id = :ticket_id \
                 """
-        result = conn.execute(text(query), {"ticket_id": ticket_id}).mappings().first()
+        result = conn.execute(_sql(query), {"ticket_id": ticket_id}).mappings().first()
         if not result:
             raise HTTPException(status_code=404, detail="Ticket not found")
 
         final_item = dict(result)
 
         # --- Fetch and Attach Custom Fields for the single ticket ---
-        custom_fields_query = text("""
+        custom_fields_query = _sql("""
             SELECT
                 ff.name,
                 fev.value
@@ -1169,7 +1202,7 @@ def create_ticket(ticket: TicketCreate):
     try:
         with _get_engine().begin() as conn:
             # --- Validate user_id ---
-            user_exists = conn.execute(text("SELECT id FROM ost_user WHERE id = :user_id"),
+            user_exists = conn.execute(_sql("SELECT id FROM ost_user WHERE id = :user_id"),
                                        {"user_id": ticket.user_id}).first()
             if not user_exists:
                 raise HTTPException(status_code=400, detail=f"User with id {ticket.user_id} does not exist.")
@@ -1181,7 +1214,7 @@ def create_ticket(ticket: TicketCreate):
             insert_dept_id = ticket.dept_id if ticket.dept_id is not None else 1
 
             # COALESCE keeps osTicket's column default ('Other') when no source is given.
-            res = conn.execute(text("""
+            res = conn.execute(_sql("""
                                     INSERT INTO ost_ticket (number, user_id, dept_id, topic_id, status_id, source, created, updated)
                                     VALUES (:n, :user_id, :dept_id, :topic, :status_id, COALESCE(:source, 'Other'), NOW(), NOW())
                                     """), {"n": t_num, "user_id": ticket.user_id, "dept_id": insert_dept_id,
@@ -1189,11 +1222,11 @@ def create_ticket(ticket: TicketCreate):
                                            "source": ticket.source})
             tid = res.lastrowid
 
-            thread_res = conn.execute(text("INSERT INTO ost_thread (object_id, object_type, created) VALUES (:id, 'T', NOW())"),
+            thread_res = conn.execute(_sql("INSERT INTO ost_thread (object_id, object_type, created) VALUES (:id, 'T', NOW())"),
                          {"id": tid})
             thid = thread_res.lastrowid
 
-            entry_id = conn.execute(text("""
+            entry_id = conn.execute(_sql("""
                               INSERT INTO ost_thread_entry (thread_id, type, title, body, poster, source, created, updated)
                               VALUES (:thid, 'M', :title, :body, :p, :source, NOW(), NOW())
                               """), {"thid": thid, "title": ticket.subject, "body": ticket.message, "p": "API",
@@ -1222,7 +1255,7 @@ def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
     `ost_ticket__cdata` is written only if it exists with a `subject` column; osTicket creates
     it on demand and fills it from the form entries when it does.
     """
-    field = conn.execute(text("""
+    field = conn.execute(_sql("""
         SELECT f.id AS form_id, ff.id AS field_id
         FROM ost_form f
         JOIN ost_form_field ff ON ff.form_id = f.id AND ff.name = 'subject'
@@ -1235,19 +1268,19 @@ def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
                        "the subject is stored only as the first message's title", ticket_id)
         return
 
-    form_entry_id = conn.execute(text("""
+    form_entry_id = conn.execute(_sql("""
         INSERT INTO ost_form_entry (form_id, object_id, object_type, sort, created, updated)
         VALUES (:form_id, :tid, 'T', 1, NOW(), NOW())
     """), {"form_id": field["form_id"], "tid": ticket_id}).lastrowid
-    conn.execute(text("INSERT INTO ost_form_entry_values (entry_id, field_id, value) VALUES (:eid, :fid, :subject)"),
+    conn.execute(_sql("INSERT INTO ost_form_entry_values (entry_id, field_id, value) VALUES (:eid, :fid, :subject)"),
                  {"eid": form_entry_id, "fid": field["field_id"], "subject": subject})
 
-    has_cdata = conn.execute(text("""
+    has_cdata = conn.execute(_sql("""
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = DATABASE() AND table_name = 'ost_ticket__cdata' AND column_name = 'subject'
     """)).first()
     if has_cdata:
-        conn.execute(text("""
+        conn.execute(_sql("""
             INSERT INTO ost_ticket__cdata (ticket_id, subject) VALUES (:tid, :subject)
             ON DUPLICATE KEY UPDATE subject = VALUES(subject)
         """), {"tid": ticket_id, "subject": subject})
@@ -1268,12 +1301,12 @@ def _ticket_numbering(conn, topic_id: Optional[int]) -> Tuple[int, str]:
     `ticket_sequence_id` and `ticket_number_format` settings. Sequence id 0 means random numbers.
     """
     if topic_id is not None:
-        topic = conn.execute(text("SELECT flags, sequence_id, number_format FROM ost_help_topic WHERE topic_id = :id"),
+        topic = conn.execute(_sql("SELECT flags, sequence_id, number_format FROM ost_help_topic WHERE topic_id = :id"),
                              {"id": topic_id}).mappings().first()
         if topic and int(topic["flags"] or 0) & TOPIC_FLAG_CUSTOM_NUMBERS:
             return int(topic["sequence_id"] or 0), topic["number_format"] or DEFAULT_TICKET_NUMBER_FORMAT
 
-    config = dict(conn.execute(text(
+    config = dict(conn.execute(_sql(
         "SELECT `key`, `value` FROM ost_config WHERE namespace = 'core' "
         "AND `key` IN ('ticket_sequence_id', 'ticket_number_format')")).all())
     try:
@@ -1290,12 +1323,12 @@ def _next_sequence_value(conn, sequence_id: int) -> Optional[int]:
     values. Never relies on LAST_INSERT_ID(): when the UPDATE matched no row it silently returned
     the id of the connection's last insert (e.g. the user just created) as the "sequence" value.
     """
-    row = conn.execute(text("SELECT `next`, `increment` FROM ost_sequence WHERE id = :id FOR UPDATE"),
+    row = conn.execute(_sql("SELECT `next`, `increment` FROM ost_sequence WHERE id = :id FOR UPDATE"),
                        {"id": sequence_id}).mappings().first()
     if row is None:
         return None
     value = int(row["next"]) + int(row["increment"] or 1)
-    conn.execute(text("UPDATE ost_sequence SET `next` = :v, updated = NOW() WHERE id = :id"),
+    conn.execute(_sql("UPDATE ost_sequence SET `next` = :v, updated = NOW() WHERE id = :id"),
                  {"v": value, "id": sequence_id})
     return value
 
@@ -1340,7 +1373,7 @@ def _generate_ticket_number(conn, topic_id: Optional[int] = None) -> str:
                 sequence_id = 0
             value = _random_value(number_format)
         number = _format_ticket_number(number_format, value, now)
-        taken = conn.execute(text("SELECT 1 FROM ost_ticket WHERE number = :n LIMIT 1"), {"n": number}).first()
+        taken = conn.execute(_sql("SELECT 1 FROM ost_ticket WHERE number = :n LIMIT 1"), {"n": number}).first()
         if not taken:
             return number
     raise RuntimeError(f"No free ticket number after {TICKET_NUMBER_ATTEMPTS} attempts (format {number_format!r})")
@@ -1363,7 +1396,7 @@ async def add_attachment(ticket_id: int, entry_id: int, file: UploadFile = File(
 
     try:
         with _get_engine().begin() as conn:
-            count_id = conn.execute(text("""
+            count_id = conn.execute(_sql("""
                                          SELECT count(*)
                                          FROM ost_thread th
                                             JOIN ost_thread_entry te ON th.id = te.thread_id
@@ -1374,16 +1407,16 @@ async def add_attachment(ticket_id: int, entry_id: int, file: UploadFile = File(
             if count_id.scalar() == 0:
                 raise HTTPException(status_code=404, detail="Ticket or message not found.")
 
-            fid = conn.execute(text("""
+            fid = conn.execute(_sql("""
                                     INSERT INTO ost_file (ft, type, size, name, `key`, signature, created)
                                     VALUES ('T', :t, :s, :n, :k, :sig, NOW())
                                     """), {"t": file.content_type, "s": len(data), "n": file.filename,
                                            "k": f_hash[:32], "sig": f_hash}).lastrowid
 
-            conn.execute(text("INSERT INTO ost_file_chunk (file_id, chunk_id, filedata) VALUES (:fid, 0, :d)"),
+            conn.execute(_sql("INSERT INTO ost_file_chunk (file_id, chunk_id, filedata) VALUES (:fid, 0, :d)"),
                          {"fid": fid, "d": data})
 
-            conn.execute(text("INSERT INTO ost_attachment (object_id, type, file_id) VALUES (:eid, 'H', :fid)"),
+            conn.execute(_sql("INSERT INTO ost_attachment (object_id, type, file_id) VALUES (:eid, 'H', :fid)"),
                          {"eid": entry_id, "fid": fid})
 
             return {"file_id": fid}
@@ -1414,12 +1447,12 @@ def add_note(ticket_id: int, note: NoteCreate):
     try:
         with _get_engine().begin() as conn:
             thread_id = conn.execute(
-                text("SELECT id FROM ost_thread WHERE object_id = :tid AND object_type = 'T'"),
+                _sql("SELECT id FROM ost_thread WHERE object_id = :tid AND object_type = 'T'"),
                 {"tid": ticket_id}).scalar()
             if thread_id is None:
                 raise HTTPException(status_code=404, detail="Ticket not found.")
 
-            res = conn.execute(text("""
+            res = conn.execute(_sql("""
                                     INSERT INTO ost_thread_entry (thread_id, type, title, body, poster, source, created, updated)
                                     VALUES (:thid, 'N', :title, :body, :poster, 'API', NOW(), NOW())
                                     """), {"thid": thread_id, "title": note.title or "", "body": note.body,
@@ -1446,7 +1479,7 @@ def add_message(ticket_id: int, message: MessageCreate):
     try:
         with _get_engine().begin() as conn:
             thread_id = conn.execute(
-                text("""
+                _sql("""
                     SELECT th.id
                     FROM ost_ticket t
                     JOIN ost_thread th ON th.object_id = t.ticket_id AND th.object_type = 'T'
@@ -1458,7 +1491,7 @@ def add_message(ticket_id: int, message: MessageCreate):
             if thread_id is None:
                 raise HTTPException(status_code=404, detail="Ticket not found or has no thread.")
 
-            entry_id = conn.execute(text("""
+            entry_id = conn.execute(_sql("""
                 INSERT INTO ost_thread_entry (thread_id, type, title, body, poster, source, created, updated)
                 VALUES (:thread_id, :type, :title, :body, :poster, 'API', NOW(), NOW())
                 """), {
@@ -1469,13 +1502,13 @@ def add_message(ticket_id: int, message: MessageCreate):
                     "poster": message.poster or "API",
                 }).lastrowid
 
-            conn.execute(text("""
+            conn.execute(_sql("""
                 UPDATE ost_thread
                 SET lastmessage = NOW(), lastresponse = NOW()
                 WHERE id = :thread_id
                 """), {"thread_id": thread_id})
             conn.execute(
-                text("UPDATE ost_ticket SET updated = NOW() WHERE ticket_id = :ticket_id"),
+                _sql("UPDATE ost_ticket SET updated = NOW() WHERE ticket_id = :ticket_id"),
                 {"ticket_id": ticket_id})
 
             return {"thread_id": thread_id, "entry_id": entry_id}
@@ -1498,7 +1531,7 @@ def update_ticket_status(ticket_id: int, payload: StatusUpdateRequest):
     """Update a ticket's status."""
     with _get_engine().begin() as conn:
         result = conn.execute(
-            text("UPDATE ost_ticket SET status_id = :status_id, updated = NOW() WHERE ticket_id = :id"),
+            _sql("UPDATE ost_ticket SET status_id = :status_id, updated = NOW() WHERE ticket_id = :id"),
             {"status_id": payload.status_id, "id": ticket_id}
         )
         if result.rowcount == 0:
@@ -1519,7 +1552,7 @@ def update_ticket_department(ticket_id: int, payload: DepartmentUpdateRequest):
     """Update the department assigned to a ticket."""
     with _get_engine().begin() as conn:
         result = conn.execute(
-            text("UPDATE ost_ticket SET dept_id = :dept_id, updated = NOW() WHERE ticket_id = :id"),
+            _sql("UPDATE ost_ticket SET dept_id = :dept_id, updated = NOW() WHERE ticket_id = :id"),
             {"dept_id": payload.dept_id, "id": ticket_id}
         )
         if result.rowcount == 0:
@@ -1540,7 +1573,7 @@ def update_ticket_team(ticket_id: int, payload: TeamUpdateRequest):
     """Update the team assigned to a ticket."""
     with _get_engine().begin() as conn:
         result = conn.execute(
-            text("UPDATE ost_ticket SET team_id = :team_id, updated = NOW() WHERE ticket_id = :id"),
+            _sql("UPDATE ost_ticket SET team_id = :team_id, updated = NOW() WHERE ticket_id = :id"),
             {"team_id": payload.team_id, "id": ticket_id}
         )
         if result.rowcount == 0:
@@ -1566,11 +1599,11 @@ def _apply_message_entry_update(conn, ticket_id: int, entry_id: int, payload: Me
         params["body"] = payload.body
 
     conn.execute(
-        text(f"UPDATE ost_thread_entry SET {', '.join(updates)} WHERE id = :entry_id"),
+        _sql(f"UPDATE ost_thread_entry SET {', '.join(updates)} WHERE id = :entry_id"),
         params
     )
     conn.execute(
-        text("UPDATE ost_ticket SET updated = NOW() WHERE ticket_id = :ticket_id"),
+        _sql("UPDATE ost_ticket SET updated = NOW() WHERE ticket_id = :ticket_id"),
         {"ticket_id": ticket_id}
     )
 
@@ -1584,7 +1617,7 @@ def update_ticket_message_entry(ticket_id: int, entry_id: int, payload: MessageU
 
     with _get_engine().begin() as conn:
         exists = conn.execute(
-            text("""
+            _sql("""
                 SELECT 1
                 FROM ost_thread_entry te
                 JOIN ost_thread th ON te.thread_id = th.id
@@ -1619,7 +1652,7 @@ def update_ticket_message(ticket_id: int, payload: MessageUpdateRequest):
 
     with _get_engine().begin() as conn:
         entry = conn.execute(
-            text("""
+            _sql("""
                 SELECT te.id
                 FROM ost_thread_entry te
                 JOIN ost_thread th ON te.thread_id = th.id
@@ -1649,7 +1682,7 @@ async def update_ticket_attachment(ticket_id: int, file_id: int, file: UploadFil
     try:
         with _get_engine().begin() as conn:
             attachment = conn.execute(
-                text("""
+                _sql("""
                     SELECT a.object_id
                     FROM ost_attachment a
                     JOIN ost_thread_entry te ON te.id = a.object_id
@@ -1662,7 +1695,7 @@ async def update_ticket_attachment(ticket_id: int, file_id: int, file: UploadFil
                 raise HTTPException(status_code=404, detail="Attachment not found for this ticket.")
 
             conn.execute(
-                text("""
+                _sql("""
                     UPDATE ost_file
                     SET ft = :ft, type = :file_type, size = :size, name = :name, `key` = :key, signature = :sig
                     WHERE id = :file_id
@@ -1678,15 +1711,15 @@ async def update_ticket_attachment(ticket_id: int, file_id: int, file: UploadFil
                 }
             )
             conn.execute(
-                text("DELETE FROM ost_file_chunk WHERE file_id = :file_id AND chunk_id = 0"),
+                _sql("DELETE FROM ost_file_chunk WHERE file_id = :file_id AND chunk_id = 0"),
                 {"file_id": file_id}
             )
             conn.execute(
-                text("INSERT INTO ost_file_chunk (file_id, chunk_id, filedata) VALUES (:file_id, 0, :data)"),
+                _sql("INSERT INTO ost_file_chunk (file_id, chunk_id, filedata) VALUES (:file_id, 0, :data)"),
                 {"file_id": file_id, "data": data}
             )
             conn.execute(
-                text("UPDATE ost_ticket SET updated = NOW() WHERE ticket_id = :ticket_id"),
+                _sql("UPDATE ost_ticket SET updated = NOW() WHERE ticket_id = :ticket_id"),
                 {"ticket_id": ticket_id}
             )
             return {"status": "updated"}
@@ -1723,7 +1756,7 @@ def close_ticket(ticket_id: int):
         closed_status_id = _get_status_id(conn, "closed")
 
         result = conn.execute(
-            text("UPDATE ost_ticket SET status_id = :status_id, closed = NOW(), updated = NOW() WHERE ticket_id = :id"),
+            _sql("UPDATE ost_ticket SET status_id = :status_id, closed = NOW(), updated = NOW() WHERE ticket_id = :id"),
             {"status_id": closed_status_id, "id": ticket_id}
         )
         if result.rowcount == 0:
