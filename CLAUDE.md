@@ -47,6 +47,8 @@ docker-compose -f docker-compose.test.yml down
 
 The four `OSTICKET_*` variables must all be set together to enable the `osticket_client.py` fetch fallback (see Architecture); if any is missing, attachments without DB-stored content simply return `content: null` as before.
 
+`TABLE_PREFIX` (default `ost_`) sets osTicket's table-name prefix. SQL in `main.py` is written with the literal `ost_` names and must be built with `_sql()`, never a bare `text()`: `_sql()` rewrites `ost_` to the configured prefix. A unit test fails if a bare `text()` call appears in `main.py`.
+
 Copy `.env.example` to `.env` for local development. Tests use `.env.test`.
 
 ## Versioning

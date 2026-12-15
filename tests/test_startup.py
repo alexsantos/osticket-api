@@ -84,3 +84,26 @@ def test_non_ascii_password_authenticates(monkeypatch):
         with admin_engine.begin() as conn:
             conn.execute(text(f"DROP USER IF EXISTS '{username}'@'%'"))
         admin_engine.dispose()
+
+
+def test_invalid_table_prefix_fails_startup(monkeypatch):
+    monkeypatch.setenv("TABLE_PREFIX", "ost_; DROP TABLE ost_ticket")
+
+    from main import app
+
+    with pytest.raises(ValueError, match="TABLE_PREFIX"):
+        with TestClient(app):
+            pass
+
+
+def test_table_prefix_read_from_env(monkeypatch):
+    monkeypatch.setenv("TABLE_PREFIX", "helpdesk_")
+
+    import main as main_module
+    from main import app
+
+    # Registers the module global for restoring, so later tests don't inherit the prefix.
+    monkeypatch.setattr(main_module, "TABLE_PREFIX", main_module.TABLE_PREFIX)
+
+    with TestClient(app):
+        assert main_module.TABLE_PREFIX == "helpdesk_"
