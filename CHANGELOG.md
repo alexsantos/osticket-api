@@ -14,6 +14,11 @@ release's tag.
   deployments are unaffected. Only letters, digits and underscores are accepted; any other value
   stops the API at startup.
 
+### Changed
+- Updated dependencies: FastAPI 0.168.1, SQLAlchemy 2.1.10, mysqlclient 2.3.2, Uvicorn 0.57.0 and
+  httpx2 2.18.1, plus their transitive dependencies. `pip-audit` reports no known
+  vulnerabilities in `uv.lock`.
+
 ## [0.15.0] - 2026-12-08
 
 ### Fixed
