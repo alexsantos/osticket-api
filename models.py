@@ -23,6 +23,15 @@ class TicketCreate(BaseModel):
     # Channel the ticket came from. When omitted, osTicket's column default
     # ('Other') is kept, so existing clients see no change.
     source: Optional[TicketSource] = None
+    # Agent in whose name the ticket is created (osTicket's ost_staff.staff_id). The ticket's
+    # "created" event names this agent, as tickets opened by an agent do. Without it the event
+    # names the requester, as osTicket does for tickets from its own API or email.
+    staff_id: Optional[int] = Field(default=None, ge=1)
+
+
+class CreatedEventCreate(BaseModel):
+    # Same meaning as TicketCreate.staff_id.
+    staff_id: Optional[int] = Field(default=None, ge=1)
 
 
 class UserCreate(BaseModel):
@@ -161,6 +170,11 @@ class TicketCreateResponse(BaseModel):
     # files to that message without a follow-up GET /tickets/{id}/messages.
     thread_id: int
     entry_id: int
+
+
+class CreatedEventResponse(BaseModel):
+    ticket_id: int
+    event_id: int
 
 
 class AttachmentResponse(BaseModel):

@@ -345,7 +345,7 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
         -   `502` if the file is stored outside the database and could not be fetched from osTicket (the fallback is not configured, or the fetch failed).
 
 -   **POST /tickets**
-    -   **Description:** Creates a new ticket. The `subject` is stored where osTicket shows it (the "Ticket Details" form's `subject` field, and `ost_ticket__cdata` for the ticket lists when that table exists) and as the first message's title. The ticket number is generated as osTicket does: with the help topic's own sequence and format when the topic has custom numbering, otherwise the system's (Admin Panel → Settings → Tickets; random digits when the sequence is "Random" or doesn't exist), skipping numbers already in use.
+    -   **Description:** Creates a new ticket. The `subject` is stored where osTicket shows it (the "Ticket Details" form's `subject` field, and `ost_ticket__cdata` for the ticket lists when that table exists) and as the first message's title. The ticket number is generated as osTicket does: with the help topic's own sequence and format when the topic has custom numbering, otherwise the system's (Admin Panel → Settings → Tickets; random digits when the sequence is "Random" or doesn't exist), skipping numbers already in use. The ticket's "created" event is recorded in its thread history ("Created by ..." in the agent panel): in the name of the agent `staff_id` when given, as for a ticket opened in the agent panel, otherwise in the requester's name, as osTicket does for tickets from its API or email. The ticket is not assigned to that agent.
     -   **Request Body:**
         ```json
         {
@@ -353,9 +353,11 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
           "subject": "Test Ticket",
           "message": "This is a test ticket.",
           "topic_id": 1,
-          "dept_id": 1
+          "dept_id": 1,
+          "staff_id": 12
         }
         ```
+        `staff_id` is optional.
     -   **Example:**
         ```bash
         curl -X POST "http://localhost:8080/tickets" \
@@ -370,8 +372,17 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
         }'
         ```
     -   **Errors:**
-        -   `400` if `user_id` does not exist.
+        -   `400` if `user_id` does not exist, or `staff_id` is not an active agent.
         -   `422` if `message` exceeds 65535 characters (osTicket stores it in a `TEXT` column).
+
+-   **POST /tickets/{ticket_id}/events/created**
+    -   **Description:** Adds the "created" event to the thread history of a ticket that has none, dated when the ticket was created. Tickets created by `POST /tickets` up to 0.16.1 have no such event; on some osTicket installs (seen on a customised 1.10.4) their page in the agent panel then stops at the first message, which looks empty.
+    -   **Request Body:** `{"staff_id": 12}`, or `{}` for the requester. `staff_id` works as in `POST /tickets`.
+    -   **Response:** `201` with `{"ticket_id": 123, "event_id": 456}`.
+    -   **Errors:**
+        -   `400` if `staff_id` is not an active agent.
+        -   `404` if the ticket does not exist.
+        -   `409` if the ticket already has a "created" event (nothing is changed).
 
 -   **POST /tickets/{ticket_id}/messages/{entry_id}/attachments**
     -   **Description:** Attaches a file to an existing message of an existing ticket.
