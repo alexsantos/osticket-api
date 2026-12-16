@@ -2720,6 +2720,107 @@ def test_create_ticket_returns_thread_and_entry_ids(client: TestClient, db_conn)
     assert upload.status_code == 200
 
 
+def _seed_agent(db_conn, staff_id=7, username="api.agent", isactive=1):
+    db_conn.execute(text("INSERT INTO ost_staff (staff_id, username, signature, isactive, created, updated) "
+                         "VALUES (:id, :u, '', :a, NOW(), NOW())"), {"id": staff_id, "u": username, "a": isactive})
+
+
+def _created_events(db_conn, thread_id):
+    return _query(db_conn, """
+        SELECT staff_id, team_id, dept_id, topic_id, username, uid, uid_type, annulled, timestamp
+        FROM ost_thread_event WHERE thread_id = :t AND state = 'created'
+    """, {"t": thread_id})
+
+
+def test_create_ticket_logs_created_event_for_requester(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+
+    body = client.post("/tickets", headers=headers, json={"user_id": user_id, "subject": "S", "message": "M",
+                                                          "topic_id": 3, "dept_id": 4}).json()
+
+    (event,) = _created_events(db_conn, body["thread_id"])
+    # As osTicket logs a ticket from its API or email: by the requester, as SYSTEM, unassigned.
+    assert (event["username"], event["uid"], event["uid_type"]) == ("SYSTEM", user_id, "U")
+    assert (event["staff_id"], event["team_id"], event["dept_id"], event["topic_id"]) == (0, 0, 4, 3)
+    assert event["annulled"] == 0
+
+
+def test_create_ticket_with_staff_id_logs_created_event_for_agent(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+        _seed_agent(db_conn, staff_id=7, username="api.agent")
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+
+    response = client.post("/tickets", headers=headers,
+                           json={"user_id": user_id, "subject": "S", "message": "M", "staff_id": 7})
+    assert response.status_code == 200
+    body = response.json()
+
+    (event,) = _created_events(db_conn, body["thread_id"])
+    assert (event["username"], event["uid"], event["uid_type"]) == ("api.agent", 7, "S")
+    # Created by the agent, not assigned to them.
+    assert event["staff_id"] == 0
+    assert _query(db_conn, "SELECT staff_id FROM ost_ticket WHERE ticket_id = :t", {"t": body["ticket_id"]})[0]["staff_id"] == 0
+
+
+@pytest.mark.parametrize("staff", [None, 0], ids=["unknown", "inactive"])
+def test_create_ticket_rejects_unknown_or_inactive_agent(client: TestClient, db_conn, staff):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+        if staff is not None:
+            _seed_agent(db_conn, staff_id=7, isactive=staff)
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+
+    response = client.post("/tickets", headers=headers,
+                           json={"user_id": user_id, "subject": "S", "message": "M", "staff_id": 7})
+
+    assert response.status_code == 400
+    assert "Agent with id 7" in response.json()["detail"]
+    assert _query(db_conn, "SELECT COUNT(*) AS n FROM ost_ticket")[0]["n"] == 0
+
+
+def test_add_created_event_to_existing_ticket(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+        _seed_agent(db_conn, staff_id=7, username="api.agent")
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+    body = client.post("/tickets", headers=headers, json={"user_id": user_id, "subject": "S", "message": "M",
+                                                          "topic_id": 3, "dept_id": 4}).json()
+    # A ticket created before POST /tickets logged the event, dated in the past.
+    with db_conn.begin():
+        db_conn.execute(text("DELETE FROM ost_thread_event WHERE thread_id = :t"), {"t": body["thread_id"]})
+        db_conn.execute(text("UPDATE ost_ticket SET created = '2026-12-01 10:00:00' WHERE ticket_id = :t"),
+                        {"t": body["ticket_id"]})
+
+    response = client.post(f"/tickets/{body['ticket_id']}/events/created", headers=headers, json={"staff_id": 7})
+    assert response.status_code == 201
+    assert response.json()["ticket_id"] == body["ticket_id"]
+
+    (event,) = _created_events(db_conn, body["thread_id"])
+    assert (event["username"], event["uid"], event["uid_type"]) == ("api.agent", 7, "S")
+    assert (event["dept_id"], event["topic_id"]) == (4, 3)
+    assert event["timestamp"] == datetime(2026, 12, 1, 10, 0, 0)
+
+    again = client.post(f"/tickets/{body['ticket_id']}/events/created", headers=headers, json={})
+    assert again.status_code == 409
+    assert len(_created_events(db_conn, body["thread_id"])) == 1
+
+
+def test_add_created_event_unknown_ticket(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+
+    response = client.post("/tickets/999/events/created", headers=headers, json={})
+
+    assert response.status_code == 404
+
+
 def test_create_ticket_with_source(client: TestClient, db_conn):
     with db_conn.begin():
         headers = _seed_api_key(db_conn)

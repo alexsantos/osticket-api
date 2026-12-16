@@ -8,6 +8,24 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-16
+
+### Fixed
+- Tickets created through the API are now shown in osTicket's agent panel. `POST /tickets` didn't
+  record the ticket's "created" event in its thread history, and on some osTicket installs (seen
+  on a customised 1.10.4, whose ticket view reads the ticket's creator from that event) the ticket
+  page then stopped at the first message: the thread showed "(1)" but the message area was empty
+  and the rest of the page was missing. 0.16.1 didn't fix this: the requester on the message was
+  not the cause. The event is now recorded as osTicket does, in the requester's name.
+
+### Added
+- `staff_id` (optional) on `POST /tickets`: the ticket's "created" event names this agent, as for
+  a ticket opened in the agent panel. It must be an active agent (`400` otherwise). The ticket is
+  not assigned to them.
+- `POST /tickets/{ticket_id}/events/created` adds the missing "created" event to a ticket created
+  earlier, dated when the ticket was created (`409` if it already has one), to repair tickets
+  created by 0.16.1 and earlier.
+
 ## [0.16.1] - 2026-12-16
 
 ### Fixed
