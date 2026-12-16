@@ -8,6 +8,18 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-16
+
+### Fixed
+- Messages created through the API are now shown in osTicket's agent panel. The initial message
+  of `POST /tickets` and messages (type `M`) from `POST /tickets/{ticket_id}/messages` were stored
+  with neither a user nor an agent (`user_id` and `staff_id` both 0), and on some osTicket installs
+  (seen on 1.10.4) the ticket page then stopped where the message should be: the thread showed
+  "(1)" but the message area was empty and the rest of the page was missing. These messages are
+  now posted by the ticket's requester (`user_id`), as osTicket does. Responses and other entry
+  types are unchanged. Messages created earlier keep `user_id` 0; to repair them, set it from
+  their ticket's `user_id` in the database.
+
 ## [0.16.0] - 2026-12-15
 
 ### Added
