@@ -20,7 +20,7 @@ from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.exc import IntegrityError
 
 import osticket_client
-from models import (AttachmentResponse, CloseResponse, DepartmentResponse, TeamResponse,
+from models import (AttachmentResponse, CloseResponse, CreatedEventCreate, CreatedEventResponse, DepartmentResponse, TeamResponse,
                     HealthResponse, MessageCreate, MessageResponse, NoteCreate, NoteResponse, PaginatedTicketResponse, StatusResponse,
                     TicketCreate, TicketCreateResponse, TopicResponse, UserCreate, UserResponse, PaginatedUserResponse, TicketItem, MessagesResponse,
                     StatusUpdateRequest, DepartmentUpdateRequest, TeamUpdateRequest, MessageUpdateRequest,
@@ -204,7 +204,7 @@ async def verify_token(x_api_key: str = Header(...)):
             raise HTTPException(status_code=403, detail="API Key is not active")
 
 app = FastAPI(
-    title="osTicket Ultimate Python API", version="0.16.1", lifespan=lifespan
+    title="osTicket Ultimate Python API", version="0.16.2", lifespan=lifespan
 )
 
 
@@ -1198,6 +1198,8 @@ def create_ticket(ticket: TicketCreate):
     as osTicket does: the help topic's custom numbering if it has one, otherwise the system's
     sequence (or random numbers) and format, skipping numbers already in use.
     It requires a valid `user_id` and will raise an error if the user does not exist.
+    The ticket's "created" event names the agent `staff_id` when given (it must be an active
+    agent), otherwise the requester.
     """
     try:
         with _get_engine().begin() as conn:
@@ -1206,6 +1208,7 @@ def create_ticket(ticket: TicketCreate):
                                        {"user_id": ticket.user_id}).first()
             if not user_exists:
                 raise HTTPException(status_code=400, detail=f"User with id {ticket.user_id} does not exist.")
+            agent = _get_active_agent(conn, ticket.staff_id) if ticket.staff_id is not None else None
 
             open_status_id = _get_status_id(conn, "open")
 
@@ -1237,12 +1240,81 @@ def create_ticket(ticket: TicketCreate):
                                      "source": ticket.source or ""}).lastrowid
 
             _save_ticket_subject(conn, tid, ticket.subject)
+            _log_created_event(conn, thid, insert_dept_id, insert_topic_id, ticket.user_id, agent)
 
             return {"ticket_id": tid, "number": t_num, "thread_id": thid, "entry_id": entry_id}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail="An internal error occurred while creating the ticket.") from e
+
+
+def _get_active_agent(conn, staff_id: int):
+    """The active agent with this id (staff_id, username), or a 400 if there is none."""
+    agent = conn.execute(_sql("SELECT staff_id, username FROM ost_staff WHERE staff_id = :id AND isactive = 1"),
+                         {"id": staff_id}).mappings().first()
+    if not agent:
+        raise HTTPException(status_code=400, detail=f"Agent with id {staff_id} does not exist or is not active.")
+    return agent
+
+
+def _log_created_event(conn, thread_id: int, dept_id: int, topic_id: int, user_id: int,
+                       agent=None, timestamp: Optional[datetime] = None) -> int:
+    """
+    Record a ticket's "created" event in its thread history, as osTicket's `Ticket::create` does
+    (`logEvent('created')`): "Created by ..." in the agent panel. Some installs' ticket view reads
+    the ticket's creator from this event, and the page stops at the first message when it is
+    missing (seen on a customised osTicket 1.10.4).
+
+    With an agent, the event names that agent (`uid_type` 'S'), as for a ticket opened in the
+    agent panel. Without one it names the requester as 'SYSTEM' (`uid_type` 'U'), as osTicket
+    does for tickets from its API or email. The ticket is not assigned, so `staff_id` is 0.
+    """
+    if agent is not None:
+        username, uid, uid_type = agent["username"], agent["staff_id"], "S"
+    else:
+        username, uid, uid_type = "SYSTEM", user_id, "U"
+    return conn.execute(_sql("""
+        INSERT INTO ost_thread_event
+            (thread_id, staff_id, team_id, dept_id, topic_id, state, data, username, uid, uid_type, annulled, timestamp)
+        VALUES (:thid, 0, 0, :dept_id, :topic_id, 'created', NULL, :username, :uid, :uid_type, 0, COALESCE(:ts, NOW()))
+    """), {"thid": thread_id, "dept_id": dept_id, "topic_id": topic_id, "username": username,
+           "uid": uid, "uid_type": uid_type, "ts": timestamp}).lastrowid
+
+
+@app.post("/tickets/{ticket_id}/events/created", dependencies=[Depends(verify_token)], tags=["Tickets"],
+          response_model=CreatedEventResponse, status_code=201)
+def create_ticket_created_event(ticket_id: int, body: CreatedEventCreate):
+    """
+    Add the missing "created" event to a ticket's thread history, dated when the ticket was created.
+
+    For tickets created by `POST /tickets` before it recorded this event (0.16.1 and earlier),
+    whose page in the agent panel stops at the first message on some osTicket installs.
+    `staff_id` works as in `POST /tickets`. A ticket that already has a "created" event is left
+    unchanged (409).
+    """
+    try:
+        with _get_engine().begin() as conn:
+            ticket = conn.execute(_sql("""
+                SELECT t.ticket_id, t.user_id, t.dept_id, t.topic_id, t.created, th.id AS thread_id
+                FROM ost_ticket t JOIN ost_thread th ON th.object_id = t.ticket_id AND th.object_type = 'T'
+                WHERE t.ticket_id = :tid
+                FOR UPDATE
+            """), {"tid": ticket_id}).mappings().first()
+            if not ticket:
+                raise HTTPException(status_code=404, detail=f"Ticket with id {ticket_id} not found.")
+            exists = conn.execute(_sql("SELECT 1 FROM ost_thread_event WHERE thread_id = :thid AND state = 'created' LIMIT 1"),
+                                  {"thid": ticket["thread_id"]}).first()
+            if exists:
+                raise HTTPException(status_code=409, detail=f"Ticket {ticket_id} already has a 'created' event.")
+            agent = _get_active_agent(conn, body.staff_id) if body.staff_id is not None else None
+            event_id = _log_created_event(conn, ticket["thread_id"], ticket["dept_id"], ticket["topic_id"],
+                                          ticket["user_id"], agent, ticket["created"])
+            return {"ticket_id": ticket_id, "event_id": event_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="An internal error occurred while adding the event.") from e
 
 
 def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
