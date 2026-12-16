@@ -204,7 +204,7 @@ async def verify_token(x_api_key: str = Header(...)):
             raise HTTPException(status_code=403, detail="API Key is not active")
 
 app = FastAPI(
-    title="osTicket Ultimate Python API", version="0.16.0", lifespan=lifespan
+    title="osTicket Ultimate Python API", version="0.16.1", lifespan=lifespan
 )
 
 
@@ -1226,10 +1226,14 @@ def create_ticket(ticket: TicketCreate):
                          {"id": tid})
             thid = thread_res.lastrowid
 
+            # The initial message is posted by the requester, as osTicket does: a message with
+            # neither user_id nor staff_id breaks the agent panel's ticket view on some osTicket
+            # installs (the page stops where the message should be).
             entry_id = conn.execute(_sql("""
-                              INSERT INTO ost_thread_entry (thread_id, type, title, body, poster, source, created, updated)
-                              VALUES (:thid, 'M', :title, :body, :p, :source, NOW(), NOW())
-                              """), {"thid": thid, "title": ticket.subject, "body": ticket.message, "p": "API",
+                              INSERT INTO ost_thread_entry (thread_id, user_id, type, title, body, poster, source, created, updated)
+                              VALUES (:thid, :user_id, 'M', :title, :body, :p, :source, NOW(), NOW())
+                              """), {"thid": thid, "user_id": ticket.user_id, "title": ticket.subject,
+                                     "body": ticket.message, "p": "API",
                                      "source": ticket.source or ""}).lastrowid
 
             _save_ticket_subject(conn, tid, ticket.subject)
@@ -1478,25 +1482,31 @@ def add_message(ticket_id: int, message: MessageCreate):
     """Add a public message or reply to a ticket's thread."""
     try:
         with _get_engine().begin() as conn:
-            thread_id = conn.execute(
+            thread = conn.execute(
                 _sql("""
-                    SELECT th.id
+                    SELECT th.id, t.user_id
                     FROM ost_ticket t
                     JOIN ost_thread th ON th.object_id = t.ticket_id AND th.object_type = 'T'
                     WHERE t.ticket_id = :ticket_id
                     ORDER BY th.id
                     LIMIT 1
                 """),
-                {"ticket_id": ticket_id}).scalar_one_or_none()
-            if thread_id is None:
+                {"ticket_id": ticket_id}).first()
+            if thread is None:
                 raise HTTPException(status_code=404, detail="Ticket not found or has no thread.")
+            thread_id, requester_id = thread
 
+            entry_type = message.type or "M"
             entry_id = conn.execute(_sql("""
-                INSERT INTO ost_thread_entry (thread_id, type, title, body, poster, source, created, updated)
-                VALUES (:thread_id, :type, :title, :body, :poster, 'API', NOW(), NOW())
+                INSERT INTO ost_thread_entry (thread_id, user_id, type, title, body, poster, source, created, updated)
+                VALUES (:thread_id, :user_id, :type, :title, :body, :poster, 'API', NOW(), NOW())
                 """), {
                     "thread_id": thread_id,
-                    "type": message.type or "M",
+                    # A message (M) is posted by the ticket's requester, as in osTicket: an entry
+                    # with neither user_id nor staff_id breaks the agent panel's ticket view on
+                    # some osTicket installs. Other types keep no user.
+                    "user_id": requester_id if entry_type == "M" else 0,
+                    "type": entry_type,
                     "title": message.title or "",
                     "body": message.body,
                     "poster": message.poster or "API",

@@ -1287,8 +1287,9 @@ def test_add_message_to_ticket_returns_thread_and_entry_ids(client: TestClient, 
     assert entry_id > 0
 
     with db_conn.begin():
-        row = db_conn.execute(text("SELECT thread_id, type, body, poster, title FROM ost_thread_entry WHERE id = :id"), {"id": entry_id}).mappings().first()
+        row = db_conn.execute(text("SELECT thread_id, user_id, type, body, poster, title FROM ost_thread_entry WHERE id = :id"), {"id": entry_id}).mappings().first()
     assert row["thread_id"] == thread_id
+    assert row["user_id"] == user_id
     assert row["type"] == "M"
     assert row["body"] == "The requested update is ready."
     assert row["poster"] == "API"
@@ -2702,13 +2703,16 @@ def test_create_ticket_returns_thread_and_entry_ids(client: TestClient, db_conn)
     body = response.json()
 
     (entry,) = _query(db_conn, """
-        SELECT te.id, te.thread_id, th.object_id, te.body
+        SELECT te.id, te.thread_id, th.object_id, te.body, te.user_id, te.staff_id
         FROM ost_thread_entry te JOIN ost_thread th ON th.id = te.thread_id
         WHERE te.id = :eid
     """, {"eid": body["entry_id"]})
     assert entry["thread_id"] == body["thread_id"]
     assert entry["object_id"] == body["ticket_id"]
     assert entry["body"] == "M"
+    # Posted by the requester: an entry with neither user nor staff breaks osTicket's ticket view.
+    assert entry["user_id"] == user_id
+    assert entry["staff_id"] == 0
 
     # The returned entry_id is usable straight away for attachments.
     upload = client.post(f"/tickets/{body['ticket_id']}/messages/{body['entry_id']}/attachments",
@@ -2746,3 +2750,22 @@ def test_create_ticket_invalid_source(client: TestClient, db_conn):
     response = client.post("/tickets", headers=headers,
                            json={"user_id": 1, "subject": "S", "message": "M", "source": "Fax"})
     assert response.status_code == 422
+
+
+def test_add_message_of_other_type_has_no_user(client: TestClient, db_conn):
+    """Only messages (M) are attributed to the requester; a response or note is not theirs."""
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+    user_id = client.post("/users", headers=headers, json={"name": "Rui", "email": "rui@example.com"}).json()["id"]
+    ticket_id = client.post("/tickets", headers=headers,
+                            json={"user_id": user_id, "subject": "S", "message": "M"}).json()["ticket_id"]
+
+    reply = client.post(f"/tickets/{ticket_id}/messages", headers=headers, json={"body": "Reply"})
+    response = client.post(f"/tickets/{ticket_id}/messages", headers=headers, json={"type": "R", "body": "Answer"})
+    assert reply.status_code == 200 and response.status_code == 200
+
+    rows = {r["id"]: r for r in _query(db_conn, "SELECT id, type, user_id FROM ost_thread_entry WHERE id IN (:a, :b)",
+                                       {"a": reply.json()["entry_id"], "b": response.json()["entry_id"]})}
+    assert rows[reply.json()["entry_id"]]["user_id"] == user_id
+    assert rows[response.json()["entry_id"]]["user_id"] == 0
