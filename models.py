@@ -177,6 +177,11 @@ class CreatedEventResponse(BaseModel):
     event_id: int
 
 
+class LastUpdateResponse(BaseModel):
+    ticket_id: int
+    lastupdate: datetime
+
+
 class AttachmentResponse(BaseModel):
     file_id: int
 
