@@ -8,6 +8,19 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-17
+
+### Fixed
+- Tickets created through the API are now listed with a date in the "Last Updated" column of
+  osTicket's agent panel. `POST /tickets` didn't set the ticket's `lastupdate`, and neither did new
+  messages or status changes, so the column stayed empty. Creating a ticket, adding a message,
+  changing its status and closing it now set it, as osTicket does.
+
+### Added
+- `POST /tickets/{ticket_id}/lastupdate` fills a missing `lastupdate` on a ticket created
+  earlier, with the time of its latest message (or its creation time if it has none); `409` if it
+  already has one. To repair tickets created by 0.16.2 and earlier.
+
 ## [0.16.2] - 2026-12-16
 
 ### Fixed

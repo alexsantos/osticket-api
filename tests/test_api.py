@@ -2821,6 +2821,99 @@ def test_add_created_event_unknown_ticket(client: TestClient, db_conn):
     assert response.status_code == 404
 
 
+def _lastupdate(db_conn, ticket_id):
+    return _query(db_conn, "SELECT lastupdate FROM ost_ticket WHERE ticket_id = :t", {"t": ticket_id})[0]["lastupdate"]
+
+
+def _ticket_without_lastupdate(client, db_conn, headers):
+    """A ticket as POST /tickets left it before 0.16.3: no lastupdate."""
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+    body = client.post("/tickets", headers=headers, json={"user_id": user_id, "subject": "S", "message": "M"}).json()
+    with db_conn.begin():
+        db_conn.execute(text("UPDATE ost_ticket SET lastupdate = NULL, created = '2026-12-01 10:00:00' WHERE ticket_id = :t"),
+                        {"t": body["ticket_id"]})
+        db_conn.execute(text("UPDATE ost_thread_entry SET created = '2026-12-01 10:00:00' WHERE thread_id = :t"),
+                        {"t": body["thread_id"]})
+    return body
+
+
+def test_create_ticket_sets_lastupdate(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+
+    body = client.post("/tickets", headers=headers, json={"user_id": user_id, "subject": "S", "message": "M"}).json()
+
+    (row,) = _query(db_conn, "SELECT created, lastupdate FROM ost_ticket WHERE ticket_id = :t", {"t": body["ticket_id"]})
+    # The agent panel's "Last Updated" column: empty in the ticket lists when NULL.
+    assert row["lastupdate"] is not None
+    assert row["lastupdate"] == row["created"]
+
+
+@pytest.mark.parametrize("change", ["message", "status", "close"])
+def test_ticket_changes_set_lastupdate(client: TestClient, db_conn, change):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+        db_conn.execute(text("INSERT INTO ost_ticket_status (id, name, state, mode, flags, properties, created, updated) "
+                             "VALUES (3, 'Closed', 'closed', 3, 0, '{}', NOW(), NOW())"))
+    ticket_id = _ticket_without_lastupdate(client, db_conn, headers)["ticket_id"]
+
+    if change == "message":
+        response = client.post(f"/tickets/{ticket_id}/messages", headers=headers, json={"body": "More"})
+    elif change == "status":
+        response = client.patch(f"/tickets/{ticket_id}/status", headers=headers, json={"status_id": 3})
+    else:
+        response = client.put(f"/tickets/{ticket_id}/closed", headers=headers)
+    assert response.status_code == 200
+
+    assert _lastupdate(db_conn, ticket_id) > datetime(2026, 12, 1, 10, 0, 0)
+
+
+def test_fill_lastupdate_from_latest_message(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+    body = _ticket_without_lastupdate(client, db_conn, headers)
+    with db_conn.begin():
+        # A later message and a later note: only messages count.
+        db_conn.execute(text("INSERT INTO ost_thread_entry (thread_id, type, poster, title, body, created, updated) "
+                             "VALUES (:t, 'M', 'Ana', '', 'Later', '2026-12-03 09:30:00', NOW()), "
+                             "(:t, 'N', 'Agent', '', 'Note', '2026-12-05 08:00:00', NOW())"), {"t": body["thread_id"]})
+
+    response = client.post(f"/tickets/{body['ticket_id']}/lastupdate", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"ticket_id": body["ticket_id"], "lastupdate": "2026-12-03T09:30:00"}
+    assert _lastupdate(db_conn, body["ticket_id"]) == datetime(2026, 12, 3, 9, 30, 0)
+
+    again = client.post(f"/tickets/{body['ticket_id']}/lastupdate", headers=headers)
+    assert again.status_code == 409
+    assert _lastupdate(db_conn, body["ticket_id"]) == datetime(2026, 12, 3, 9, 30, 0)
+
+
+def test_fill_lastupdate_without_messages_uses_created(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+    body = _ticket_without_lastupdate(client, db_conn, headers)
+    with db_conn.begin():
+        db_conn.execute(text("DELETE FROM ost_thread_entry WHERE thread_id = :t"), {"t": body["thread_id"]})
+
+    response = client.post(f"/tickets/{body['ticket_id']}/lastupdate", headers=headers)
+
+    assert response.status_code == 200
+    assert _lastupdate(db_conn, body["ticket_id"]) == datetime(2026, 12, 1, 10, 0, 0)
+
+
+def test_fill_lastupdate_unknown_ticket(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+
+    assert client.post("/tickets/999/lastupdate", headers=headers).status_code == 404
+
+
 def test_create_ticket_with_source(client: TestClient, db_conn):
     with db_conn.begin():
         headers = _seed_api_key(db_conn)
