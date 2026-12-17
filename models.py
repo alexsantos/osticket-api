@@ -27,6 +27,9 @@ class TicketCreate(BaseModel):
     # "created" event names this agent, as tickets opened by an agent do. Without it the event
     # names the requester, as osTicket does for tickets from its own API or email.
     staff_id: Optional[int] = Field(default=None, ge=1)
+    # Ticket priority (osTicket's ost_ticket_priority.priority_id). Without it the ticket gets
+    # the "Normal" priority.
+    priority_id: Optional[int] = Field(default=None, ge=1)
 
 
 class CreatedEventCreate(BaseModel):

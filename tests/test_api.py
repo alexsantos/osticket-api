@@ -466,6 +466,81 @@ def test_create_ticket_without_ticket_details_form(client: TestClient, db_conn):
     assert client.get(f"/tickets/{ticket_id}", headers={"X-API-Key": api_key}).json()["subject"] == "Só título"
 
 
+def _seed_priorities(db_conn):
+    """osTicket's default priorities."""
+    with db_conn.begin():
+        db_conn.execute(text("""
+            INSERT INTO ost_ticket_priority (priority_id, priority, priority_desc, priority_color, priority_urgency, ispublic)
+            VALUES (1, 'low', 'Low', '#DDFFDD', 4, 1), (2, 'normal', 'Normal', '#FFFFF0', 3, 1),
+                   (3, 'high', 'High', '#FEE7E7', 2, 1), (4, 'emergency', 'Emergency', '#FEE7E7', 1, 1)
+        """))
+
+
+def _priority_answers(db_conn, ticket_id: int) -> list:
+    with db_conn.begin():
+        return db_conn.execute(text("""
+            SELECT fev.value, fev.value_id FROM ost_form_entry fe
+            JOIN ost_form_entry_values fev ON fev.entry_id = fe.id
+            JOIN ost_form_field ff ON ff.id = fev.field_id AND ff.name = 'priority'
+            WHERE fe.object_type = 'T' AND fe.object_id = :tid
+        """), {"tid": ticket_id}).all()
+
+
+@pytest.mark.parametrize("priority_id, expected", [(None, ("Normal", 2)), (3, ("High", 3))],
+                         ids=["default-normal", "given"])
+def test_create_ticket_sets_priority(client: TestClient, db_conn, priority_id, expected):
+    """The agent panel's ticket lists show the priority from the Ticket Details form's answer and
+    ost_ticket__cdata: without it the "Priority" column is empty."""
+    db_conn.execute(text("CREATE TABLE IF NOT EXISTS ost_ticket__cdata (ticket_id int(11) unsigned NOT NULL, subject mediumtext, priority mediumtext, PRIMARY KEY (ticket_id))"))
+    db_conn.commit()
+    try:
+        user_id, api_key, _ = _setup_ticket_creation(db_conn)
+        _seed_priorities(db_conn)
+        payload = {"user_id": user_id, "subject": "Agenda", "message": "Corpo"}
+        if priority_id is not None:
+            payload["priority_id"] = priority_id
+
+        response = client.post("/tickets", headers={"X-API-Key": api_key}, json=payload)
+
+        assert response.status_code == 200
+        ticket_id = response.json()["ticket_id"]
+        assert [tuple(a) for a in _priority_answers(db_conn, ticket_id)] == [expected]
+        cdata = db_conn.execute(text("SELECT subject, priority FROM ost_ticket__cdata WHERE ticket_id = :tid"), {"tid": ticket_id}).one()
+        db_conn.commit()
+        assert (cdata.subject, cdata.priority) == ("Agenda", str(expected[1]))
+    finally:
+        db_conn.rollback()
+        db_conn.execute(text("DROP TABLE IF EXISTS ost_ticket__cdata"))
+        db_conn.commit()
+
+
+def test_create_ticket_rejects_unknown_priority(client: TestClient, db_conn):
+    user_id, api_key, _ = _setup_ticket_creation(db_conn)
+    _seed_priorities(db_conn)
+
+    response = client.post("/tickets", headers={"X-API-Key": api_key},
+                           json={"user_id": user_id, "subject": "S", "message": "M", "priority_id": 9})
+
+    assert response.status_code == 400
+    assert "Priority with id 9" in response.json()["detail"]
+    assert _query(db_conn, "SELECT COUNT(*) AS n FROM ost_ticket")[0]["n"] == 0
+
+
+def test_create_ticket_without_priority_field_still_works(client: TestClient, db_conn):
+    """A Ticket Details form without a priority field: the ticket is created without a priority."""
+    user_id, api_key, field_id = _setup_ticket_creation(db_conn)
+    _seed_priorities(db_conn)
+    with db_conn.begin():
+        db_conn.execute(text("DELETE FROM ost_form_field WHERE name = 'priority'"))
+
+    response = client.post("/tickets", headers={"X-API-Key": api_key},
+                           json={"user_id": user_id, "subject": "S", "message": "M"})
+
+    assert response.status_code == 200
+    answers = _subject_answers(db_conn, response.json()["ticket_id"])
+    assert [(a.field_id, a.value) for a in answers] == [(field_id, "S")]
+
+
 def test_create_ticket_with_seq_format(client: TestClient, db_conn):
     with db_conn.begin():
         db_conn.execute(text("INSERT INTO ost_department (id, name, signature, ispublic, created, updated) VALUES (1, 'Test Department', 'Test Signature', 1, NOW(), NOW())"))

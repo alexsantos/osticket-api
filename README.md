@@ -354,10 +354,11 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
           "message": "This is a test ticket.",
           "topic_id": 1,
           "dept_id": 1,
-          "staff_id": 12
+          "staff_id": 12,
+          "priority_id": 2
         }
         ```
-        `staff_id` is optional.
+        `staff_id` and `priority_id` are optional. Without `priority_id` the ticket gets the "Normal" priority (`ost_ticket_priority.priority = 'normal'`); it is stored in the Ticket Details form's `priority` field and in `ost_ticket__cdata`, where the ticket lists show it.
     -   **Example:**
         ```bash
         curl -X POST "http://localhost:8080/tickets" \
@@ -372,7 +373,7 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
         }'
         ```
     -   **Errors:**
-        -   `400` if `user_id` does not exist, or `staff_id` is not an active agent.
+        -   `400` if `user_id` does not exist, `staff_id` is not an active agent, or `priority_id` does not exist.
         -   `422` if `message` exceeds 65535 characters (osTicket stores it in a `TEXT` column).
 
 -   **POST /tickets/{ticket_id}/events/created**
