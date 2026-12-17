@@ -20,7 +20,7 @@ from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.exc import IntegrityError
 
 import osticket_client
-from models import (AttachmentResponse, CloseResponse, CreatedEventCreate, CreatedEventResponse, DepartmentResponse, TeamResponse,
+from models import (AttachmentResponse, CloseResponse, CreatedEventCreate, CreatedEventResponse, DepartmentResponse, LastUpdateResponse, TeamResponse,
                     HealthResponse, MessageCreate, MessageResponse, NoteCreate, NoteResponse, PaginatedTicketResponse, StatusResponse,
                     TicketCreate, TicketCreateResponse, TopicResponse, UserCreate, UserResponse, PaginatedUserResponse, TicketItem, MessagesResponse,
                     StatusUpdateRequest, DepartmentUpdateRequest, TeamUpdateRequest, MessageUpdateRequest,
@@ -204,7 +204,7 @@ async def verify_token(x_api_key: str = Header(...)):
             raise HTTPException(status_code=403, detail="API Key is not active")
 
 app = FastAPI(
-    title="osTicket Ultimate Python API", version="0.16.2", lifespan=lifespan
+    title="osTicket Ultimate Python API", version="0.16.3", lifespan=lifespan
 )
 
 
@@ -1218,8 +1218,8 @@ def create_ticket(ticket: TicketCreate):
 
             # COALESCE keeps osTicket's column default ('Other') when no source is given.
             res = conn.execute(_sql("""
-                                    INSERT INTO ost_ticket (number, user_id, dept_id, topic_id, status_id, source, created, updated)
-                                    VALUES (:n, :user_id, :dept_id, :topic, :status_id, COALESCE(:source, 'Other'), NOW(), NOW())
+                                    INSERT INTO ost_ticket (number, user_id, dept_id, topic_id, status_id, source, created, updated, lastupdate)
+                                    VALUES (:n, :user_id, :dept_id, :topic, :status_id, COALESCE(:source, 'Other'), NOW(), NOW(), NOW())
                                     """), {"n": t_num, "user_id": ticket.user_id, "dept_id": insert_dept_id,
                                            "topic": insert_topic_id, "status_id": open_status_id,
                                            "source": ticket.source})
@@ -1315,6 +1315,42 @@ def create_ticket_created_event(ticket_id: int, body: CreatedEventCreate):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail="An internal error occurred while adding the event.") from e
+
+
+@app.post("/tickets/{ticket_id}/lastupdate", dependencies=[Depends(verify_token)], tags=["Tickets"],
+          response_model=LastUpdateResponse)
+def fill_ticket_lastupdate(ticket_id: int):
+    """
+    Fill a ticket's missing `lastupdate`, the agent panel's "Last Updated" column.
+
+    For tickets created by `POST /tickets` before it set it (0.16.2 and earlier), shown in the
+    ticket lists without a date. It becomes the time of the ticket's latest message, or the
+    ticket's creation time if it has none. A ticket that already has one is left unchanged (409).
+    """
+    try:
+        with _get_engine().begin() as conn:
+            ticket = conn.execute(_sql("SELECT ticket_id, lastupdate FROM ost_ticket WHERE ticket_id = :tid FOR UPDATE"),
+                                  {"tid": ticket_id}).mappings().first()
+            if not ticket:
+                raise HTTPException(status_code=404, detail=f"Ticket with id {ticket_id} not found.")
+            if ticket["lastupdate"] is not None:
+                raise HTTPException(status_code=409, detail=f"Ticket {ticket_id} already has a last update.")
+            conn.execute(_sql("""
+                UPDATE ost_ticket t
+                SET t.lastupdate = COALESCE(
+                    (SELECT MAX(te.created)
+                     FROM ost_thread th JOIN ost_thread_entry te ON te.thread_id = th.id
+                     WHERE th.object_id = t.ticket_id AND th.object_type = 'T' AND te.type = 'M'),
+                    t.created)
+                WHERE t.ticket_id = :tid
+            """), {"tid": ticket_id})
+            lastupdate = conn.execute(_sql("SELECT lastupdate FROM ost_ticket WHERE ticket_id = :tid"),
+                                      {"tid": ticket_id}).scalar_one()
+            return {"ticket_id": ticket_id, "lastupdate": lastupdate}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="An internal error occurred while setting the last update.") from e
 
 
 def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
@@ -1589,8 +1625,9 @@ def add_message(ticket_id: int, message: MessageCreate):
                 SET lastmessage = NOW(), lastresponse = NOW()
                 WHERE id = :thread_id
                 """), {"thread_id": thread_id})
+            # lastupdate is the agent panel's "Last Updated" column, set by osTicket on a new message.
             conn.execute(
-                _sql("UPDATE ost_ticket SET updated = NOW() WHERE ticket_id = :ticket_id"),
+                _sql("UPDATE ost_ticket SET updated = NOW(), lastupdate = NOW() WHERE ticket_id = :ticket_id"),
                 {"ticket_id": ticket_id})
 
             return {"thread_id": thread_id, "entry_id": entry_id}
@@ -1613,7 +1650,7 @@ def update_ticket_status(ticket_id: int, payload: StatusUpdateRequest):
     """Update a ticket's status."""
     with _get_engine().begin() as conn:
         result = conn.execute(
-            _sql("UPDATE ost_ticket SET status_id = :status_id, updated = NOW() WHERE ticket_id = :id"),
+            _sql("UPDATE ost_ticket SET status_id = :status_id, updated = NOW(), lastupdate = NOW() WHERE ticket_id = :id"),
             {"status_id": payload.status_id, "id": ticket_id}
         )
         if result.rowcount == 0:
@@ -1832,13 +1869,13 @@ def close_ticket(ticket_id: int):
     Close a ticket.
 
     This is a convenience endpoint that sets the ticket's status to 'closed' (typically status_id 3)
-    and updates its `closed` and `updated` timestamps.
+    and updates its `closed`, `updated` and `lastupdate` timestamps.
     """
     with _get_engine().begin() as conn:
         closed_status_id = _get_status_id(conn, "closed")
 
         result = conn.execute(
-            _sql("UPDATE ost_ticket SET status_id = :status_id, closed = NOW(), updated = NOW() WHERE ticket_id = :id"),
+            _sql("UPDATE ost_ticket SET status_id = :status_id, closed = NOW(), updated = NOW(), lastupdate = NOW() WHERE ticket_id = :id"),
             {"status_id": closed_status_id, "id": ticket_id}
         )
         if result.rowcount == 0:

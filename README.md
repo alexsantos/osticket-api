@@ -384,6 +384,13 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
         -   `404` if the ticket does not exist.
         -   `409` if the ticket already has a "created" event (nothing is changed).
 
+-   **POST /tickets/{ticket_id}/lastupdate**
+    -   **Description:** Fills a ticket's missing `lastupdate`, the "Last Updated" column of the agent panel's ticket lists, with the time of its latest message, or its creation time if it has none. Tickets created by `POST /tickets` up to 0.16.2 have none and are listed without a date. `POST /tickets`, new messages and status changes set it since 0.16.3.
+    -   **Response:** `200` with `{"ticket_id": 123, "lastupdate": "2026-12-16T17:57:00"}`.
+    -   **Errors:**
+        -   `404` if the ticket does not exist.
+        -   `409` if the ticket already has a `lastupdate` (nothing is changed).
+
 -   **POST /tickets/{ticket_id}/messages/{entry_id}/attachments**
     -   **Description:** Attaches a file to an existing message of an existing ticket.
     -   **Path Parameter:**
