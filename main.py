@@ -1199,7 +1199,8 @@ def create_ticket(ticket: TicketCreate):
     sequence (or random numbers) and format, skipping numbers already in use.
     It requires a valid `user_id` and will raise an error if the user does not exist.
     The ticket's "created" event names the agent `staff_id` when given (it must be an active
-    agent), otherwise the requester.
+    agent), otherwise the requester. The ticket's priority is `priority_id` when given (it must
+    exist), otherwise "Normal".
     """
     try:
         with _get_engine().begin() as conn:
@@ -1209,6 +1210,7 @@ def create_ticket(ticket: TicketCreate):
             if not user_exists:
                 raise HTTPException(status_code=400, detail=f"User with id {ticket.user_id} does not exist.")
             agent = _get_active_agent(conn, ticket.staff_id) if ticket.staff_id is not None else None
+            priority = _get_ticket_priority(conn, ticket.priority_id)
 
             open_status_id = _get_status_id(conn, "open")
 
@@ -1239,7 +1241,7 @@ def create_ticket(ticket: TicketCreate):
                                      "body": ticket.message, "p": "API",
                                      "source": ticket.source or ""}).lastrowid
 
-            _save_ticket_subject(conn, tid, ticket.subject)
+            _save_ticket_details(conn, tid, ticket.subject, priority)
             _log_created_event(conn, thid, insert_dept_id, insert_topic_id, ticket.user_id, agent)
 
             return {"ticket_id": tid, "number": t_num, "thread_id": thid, "entry_id": entry_id}
@@ -1353,9 +1355,33 @@ def fill_ticket_lastupdate(ticket_id: int):
         raise HTTPException(status_code=500, detail="An internal error occurred while setting the last update.") from e
 
 
-def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
+NORMAL_PRIORITY = "normal"  # ost_ticket_priority.priority of osTicket's "Normal" priority
+
+
+def _get_ticket_priority(conn, priority_id: Optional[int]):
     """
-    Store a new ticket's subject where osTicket reads it.
+    The priority for a new ticket: `priority_id`, or osTicket's "Normal" priority when it is None.
+
+    400 if `priority_id` does not exist. None if there is no "Normal" priority: the ticket is then
+    created without one, as before.
+    """
+    if priority_id is not None:
+        priority = conn.execute(_sql("SELECT priority_id, priority_desc FROM ost_ticket_priority WHERE priority_id = :id"),
+                                {"id": priority_id}).mappings().first()
+        if not priority:
+            raise HTTPException(status_code=400, detail=f"Priority with id {priority_id} does not exist.")
+        return priority
+    priority = conn.execute(_sql("SELECT priority_id, priority_desc FROM ost_ticket_priority WHERE priority = :p"),
+                            {"p": NORMAL_PRIORITY}).mappings().first()
+    if not priority:
+        logger.warning("No '%s' priority in ost_ticket_priority; the ticket is created without a priority",
+                       NORMAL_PRIORITY)
+    return priority
+
+
+def _save_ticket_details(conn, ticket_id: int, subject: str, priority=None) -> None:
+    """
+    Store a new ticket's subject and priority where osTicket reads them.
 
     The subject is a field of the built-in "Ticket Details" form (`ost_form.type = 'T'`, field
     name `subject`): the ticket view reads it from that form's entry for the ticket
@@ -1366,11 +1392,16 @@ def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
     The form and field are looked up by type and name, never by id (ids differ per install).
     `ost_ticket__cdata` is written only if it exists with a `subject` column; osTicket creates
     it on demand and fills it from the form entries when it does.
+
+    The priority is the same form's `priority` field, stored as osTicket does: the answer's value
+    is the priority's name and its value_id the priority id, and `ost_ticket__cdata.priority` holds
+    the id. The agent panel's ticket lists show the priority from there (empty without it).
     """
     field = conn.execute(_sql("""
-        SELECT f.id AS form_id, ff.id AS field_id
+        SELECT f.id AS form_id, ff.id AS field_id, pf.id AS priority_field_id
         FROM ost_form f
         JOIN ost_form_field ff ON ff.form_id = f.id AND ff.name = 'subject'
+        LEFT JOIN ost_form_field pf ON pf.form_id = f.id AND pf.name = 'priority'
         WHERE f.type = 'T'
         ORDER BY f.id
         LIMIT 1
@@ -1386,16 +1417,32 @@ def _save_ticket_subject(conn, ticket_id: int, subject: str) -> None:
     """), {"form_id": field["form_id"], "tid": ticket_id}).lastrowid
     conn.execute(_sql("INSERT INTO ost_form_entry_values (entry_id, field_id, value) VALUES (:eid, :fid, :subject)"),
                  {"eid": form_entry_id, "fid": field["field_id"], "subject": subject})
+    if priority is not None and field["priority_field_id"] is None:
+        logger.warning("Ticket %s: no 'priority' field in osTicket's Ticket Details form; "
+                       "the ticket has no priority", ticket_id)
+        priority = None
+    if priority is not None:
+        conn.execute(_sql("INSERT INTO ost_form_entry_values (entry_id, field_id, value, value_id) "
+                          "VALUES (:eid, :fid, :desc, :pid)"),
+                     {"eid": form_entry_id, "fid": field["priority_field_id"],
+                      "desc": priority["priority_desc"], "pid": priority["priority_id"]})
 
-    has_cdata = conn.execute(_sql("""
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = DATABASE() AND table_name = 'ost_ticket__cdata' AND column_name = 'subject'
-    """)).first()
-    if has_cdata:
-        conn.execute(_sql("""
-            INSERT INTO ost_ticket__cdata (ticket_id, subject) VALUES (:tid, :subject)
-            ON DUPLICATE KEY UPDATE subject = VALUES(subject)
-        """), {"tid": ticket_id, "subject": subject})
+    cdata_columns = {row[0] for row in conn.execute(_sql("""
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND table_name = 'ost_ticket__cdata'
+          AND column_name IN ('subject', 'priority')
+    """)).all()}
+    if "subject" in cdata_columns:
+        if priority is not None and "priority" in cdata_columns:
+            conn.execute(_sql("""
+                INSERT INTO ost_ticket__cdata (ticket_id, subject, priority) VALUES (:tid, :subject, :priority)
+                ON DUPLICATE KEY UPDATE subject = VALUES(subject), priority = VALUES(priority)
+            """), {"tid": ticket_id, "subject": subject, "priority": str(priority["priority_id"])})
+        else:
+            conn.execute(_sql("""
+                INSERT INTO ost_ticket__cdata (ticket_id, subject) VALUES (:tid, :subject)
+                ON DUPLICATE KEY UPDATE subject = VALUES(subject)
+            """), {"tid": ticket_id, "subject": subject})
 
 
 # osTicket's help-topic flag "use a custom ticket number format/sequence" (Topic::FLAG_CUSTOM_NUMBERS).

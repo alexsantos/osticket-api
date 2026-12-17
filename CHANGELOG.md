@@ -8,6 +8,17 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.16.4] - 2026-12-17
+
+### Fixed
+- Tickets created through the API now have a priority, shown in the "Priority" column of
+  osTicket's agent panel lists, which was empty for them. Without `priority_id` the ticket gets
+  the "Normal" priority. It is stored as osTicket does: in the Ticket Details form's `priority`
+  field and in `ost_ticket__cdata`.
+
+### Added
+- `priority_id` (optional) on `POST /tickets`: the ticket's priority (`400` if it doesn't exist).
+
 ## [0.16.3] - 2026-12-17
 
 ### Fixed
