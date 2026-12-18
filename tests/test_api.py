@@ -2989,6 +2989,102 @@ def test_fill_lastupdate_unknown_ticket(client: TestClient, db_conn):
     assert client.post("/tickets/999/lastupdate", headers=headers).status_code == 404
 
 
+def _closed_ticket(client, db_conn, headers, closed_properties='{}'):
+    """A ticket created through the API and then closed, with a 'closed' event in its history.
+    Statuses: 1 Open (open), 3 Closed (closed, with closed_properties), 5 Reopened (open)."""
+    with db_conn.begin():
+        _seed_ticket_prereqs(db_conn)
+        db_conn.execute(text("INSERT INTO ost_ticket_status (id, name, state, mode, flags, properties, created, updated) "
+                             "VALUES (3, 'Closed', 'closed', 3, 0, :p, NOW(), NOW()), "
+                             "(5, 'Reopened', 'open', 3, 0, '{}', NOW(), NOW())"), {"p": closed_properties})
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+    body = client.post("/tickets", headers=headers, json={"user_id": user_id, "subject": "S", "message": "M",
+                                                          "topic_id": 3, "dept_id": 4}).json()
+    assert client.put(f"/tickets/{body['ticket_id']}/closed", headers=headers).status_code == 200
+    with db_conn.begin():
+        db_conn.execute(text("UPDATE ost_ticket SET isanswered = 1, staff_id = 7 WHERE ticket_id = :t"), {"t": body["ticket_id"]})
+        db_conn.execute(text("INSERT INTO ost_thread_event (thread_id, staff_id, team_id, dept_id, topic_id, state, "
+                             "username, uid, uid_type, annulled, timestamp) "
+                             "VALUES (:t, 7, 0, 4, 3, 'closed', 'agent', 7, 'S', 0, NOW())"), {"t": body["thread_id"]})
+    return body, user_id
+
+
+def _ticket_state(db_conn, ticket_id):
+    return _query(db_conn, "SELECT status_id, reopened, isanswered, staff_id FROM ost_ticket WHERE ticket_id = :t",
+                  {"t": ticket_id})[0]
+
+
+def _events(db_conn, thread_id, state):
+    return _query(db_conn, "SELECT staff_id, dept_id, topic_id, username, uid, uid_type, annulled "
+                           "FROM ost_thread_event WHERE thread_id = :t AND state = :s", {"t": thread_id, "s": state})
+
+
+def test_message_reopens_closed_ticket_with_its_reopen_status(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+    body, user_id = _closed_ticket(client, db_conn, headers, '{"allowreopen":true,"reopenstatus":5}')
+
+    response = client.post(f"/tickets/{body['ticket_id']}/messages", headers=headers, json={"body": "Ainda preciso de ajuda"})
+
+    assert response.status_code == 200
+    assert response.json()["reopened"] is True
+    state = _ticket_state(db_conn, body["ticket_id"])
+    assert state["status_id"] == 5
+    assert state["reopened"] is not None
+    assert state["isanswered"] == 0
+    assert state["staff_id"] == 7  # still assigned to the agent
+    (reopened,) = _events(db_conn, body["thread_id"], "reopened")
+    assert (reopened["username"], reopened["uid"], reopened["uid_type"]) == ("SYSTEM", user_id, "U")
+    assert (reopened["staff_id"], reopened["dept_id"], reopened["topic_id"], reopened["annulled"]) == (7, 4, 3, 0)
+    assert [e["annulled"] for e in _events(db_conn, body["thread_id"], "closed")] == [1]
+
+
+def test_message_reopens_closed_ticket_with_default_status(client: TestClient, db_conn):
+    """No reopen status on the closed status: osTicket's default status for new tickets."""
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        db_conn.execute(text("INSERT INTO ost_config (`key`, `value`, namespace, updated) "
+                             "VALUES ('default_ticket_status_id', '5', 'core', NOW())"))
+    body, _ = _closed_ticket(client, db_conn, headers)
+
+    response = client.post(f"/tickets/{body['ticket_id']}/messages", headers=headers, json={"body": "Olá"})
+
+    assert response.json()["reopened"] is True
+    assert _ticket_state(db_conn, body["ticket_id"])["status_id"] == 5
+
+
+@pytest.mark.parametrize("payload", [{"body": "Auto-reply", "reopen": False}, {"body": "Nota", "type": "N"}],
+                         ids=["reopen-false", "not-a-message"])
+def test_message_keeps_ticket_closed(client: TestClient, db_conn, payload):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+    body, _ = _closed_ticket(client, db_conn, headers)
+
+    response = client.post(f"/tickets/{body['ticket_id']}/messages", headers=headers, json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["reopened"] is False
+    state = _ticket_state(db_conn, body["ticket_id"])
+    assert (state["status_id"], state["reopened"]) == (3, None)
+    assert _events(db_conn, body["thread_id"], "reopened") == []
+    assert [e["annulled"] for e in _events(db_conn, body["thread_id"], "closed")] == [0]
+
+
+def test_message_on_open_ticket_does_not_reopen(client: TestClient, db_conn):
+    with db_conn.begin():
+        headers = _seed_api_key(db_conn)
+        _seed_ticket_prereqs(db_conn)
+    user_id = client.post("/users", headers=headers, json={"name": "Ana", "email": "ana@example.com"}).json()["id"]
+    body = client.post("/tickets", headers=headers, json={"user_id": user_id, "subject": "S", "message": "M"}).json()
+
+    response = client.post(f"/tickets/{body['ticket_id']}/messages", headers=headers, json={"body": "Mais"})
+
+    assert response.json()["reopened"] is False
+    state = _ticket_state(db_conn, body["ticket_id"])
+    assert (state["status_id"], state["reopened"]) == (1, None)
+    assert _events(db_conn, body["thread_id"], "reopened") == []
+
+
 def test_create_ticket_with_source(client: TestClient, db_conn):
     with db_conn.begin():
         headers = _seed_api_key(db_conn)

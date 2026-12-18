@@ -54,6 +54,9 @@ class MessageCreate(BaseModel):
     body: str = Field(max_length=MAX_THREAD_ENTRY_BODY_LENGTH)
     title: Optional[str] = None
     poster: Optional[str] = "API"
+    # A message (type M) on a closed ticket reopens it, as osTicket does for a reply from the
+    # requester. False keeps the ticket closed (e.g. for auto-replies).
+    reopen: bool = True
 
 
 class StatusUpdateRequest(BaseModel):
@@ -211,6 +214,8 @@ class NoteResponse(BaseModel):
 class MessageResponse(BaseModel):
     thread_id: int
     entry_id: int
+    # True when the message reopened a closed ticket.
+    reopened: bool = False
 
 
 class CloseResponse(BaseModel):

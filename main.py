@@ -1631,25 +1631,82 @@ def add_note_deprecated(ticket_id: int, note: NoteCreate):
     return add_note(ticket_id, note)
 
 
+def _reopen_status_id(conn, closed_status_properties: Optional[str]) -> int:
+    """
+    The open status a closed ticket goes back to, as osTicket's `Ticket::reopen`: the closed
+    status's "Reopen Status" setting (`properties.reopenstatus`) when it names an open status,
+    otherwise the default status for new tickets (`default_ticket_status_id`), otherwise the
+    first status in the 'open' state.
+    """
+    candidates = []
+    try:
+        props = json.loads(closed_status_properties or "{}")
+        candidates.append(int(props.get("reopenstatus") or 0))
+    except (ValueError, TypeError, AttributeError):
+        pass
+    default_id = conn.execute(_sql("SELECT `value` FROM ost_config WHERE namespace = 'core' "
+                                   "AND `key` = 'default_ticket_status_id'")).scalar_one_or_none()
+    try:
+        candidates.append(int(default_id or 0))
+    except ValueError:
+        pass
+    for status_id in candidates:
+        if status_id and conn.execute(_sql("SELECT 1 FROM ost_ticket_status WHERE id = :id AND state = 'open'"),
+                                      {"id": status_id}).first():
+            return status_id
+    return _get_status_id(conn, "open")
+
+
+def _reopen_ticket(conn, ticket_id: int, ticket) -> None:
+    """
+    Reopen a closed ticket as osTicket does when its requester replies (`Ticket::onMessage` →
+    `reopen` → `setStatus`): the open status, `reopened` = now, not answered, and a "reopened"
+    event in the history that annuls the earlier "closed" events. The event names the requester
+    as 'SYSTEM', as for a reply that arrives by email.
+    """
+    conn.execute(_sql("""
+        UPDATE ost_ticket SET status_id = :status_id, reopened = NOW(), isanswered = 0
+        WHERE ticket_id = :ticket_id
+    """), {"status_id": _reopen_status_id(conn, ticket["properties"]), "ticket_id": ticket_id})
+    conn.execute(_sql("UPDATE ost_thread_event SET annulled = 1 WHERE thread_id = :thid AND state = 'closed'"),
+                 {"thid": ticket["thread_id"]})
+    conn.execute(_sql("""
+        INSERT INTO ost_thread_event
+            (thread_id, staff_id, team_id, dept_id, topic_id, state, data, username, uid, uid_type, annulled, timestamp)
+        VALUES (:thid, :staff_id, :team_id, :dept_id, :topic_id, 'reopened', NULL, 'SYSTEM', :uid, 'U', 0, NOW())
+    """), {"thid": ticket["thread_id"], "staff_id": ticket["staff_id"] or 0, "team_id": ticket["team_id"] or 0,
+           "dept_id": ticket["dept_id"] or 0, "topic_id": ticket["topic_id"] or 0, "uid": ticket["user_id"]})
+
+
 @app.post("/tickets/{ticket_id}/messages", dependencies=[Depends(verify_token)], tags=["Tickets"],
           response_model=MessageResponse)
 def add_message(ticket_id: int, message: MessageCreate):
-    """Add a public message or reply to a ticket's thread."""
+    """
+    Add a public message or reply to a ticket's thread.
+
+    A message (type `M`) on a closed ticket reopens it, as osTicket does when the requester
+    replies: unless `reopen` is false, the ticket gets its closed status's "reopen status" (or
+    osTicket's default open status), and a "reopened" event in its history. The response's
+    `reopened` says whether it happened. The ticket stays assigned as it was.
+    """
     try:
         with _get_engine().begin() as conn:
-            thread = conn.execute(
+            ticket = conn.execute(
                 _sql("""
-                    SELECT th.id, t.user_id
+                    SELECT th.id AS thread_id, t.user_id, t.staff_id, t.team_id, t.dept_id, t.topic_id,
+                           ts.state, ts.properties
                     FROM ost_ticket t
                     JOIN ost_thread th ON th.object_id = t.ticket_id AND th.object_type = 'T'
+                    LEFT JOIN ost_ticket_status ts ON ts.id = t.status_id
                     WHERE t.ticket_id = :ticket_id
                     ORDER BY th.id
                     LIMIT 1
+                    FOR UPDATE
                 """),
-                {"ticket_id": ticket_id}).first()
-            if thread is None:
+                {"ticket_id": ticket_id}).mappings().first()
+            if ticket is None:
                 raise HTTPException(status_code=404, detail="Ticket not found or has no thread.")
-            thread_id, requester_id = thread
+            thread_id, requester_id = ticket["thread_id"], ticket["user_id"]
 
             entry_type = message.type or "M"
             entry_id = conn.execute(_sql("""
@@ -1677,7 +1734,11 @@ def add_message(ticket_id: int, message: MessageCreate):
                 _sql("UPDATE ost_ticket SET updated = NOW(), lastupdate = NOW() WHERE ticket_id = :ticket_id"),
                 {"ticket_id": ticket_id})
 
-            return {"thread_id": thread_id, "entry_id": entry_id}
+            reopened = (entry_type == "M" and message.reopen and ticket["state"] == "closed")
+            if reopened:
+                _reopen_ticket(conn, ticket_id, ticket)
+
+            return {"thread_id": thread_id, "entry_id": entry_id, "reopened": reopened}
     except HTTPException:
         raise
     except Exception as e:
