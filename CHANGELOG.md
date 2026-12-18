@@ -8,6 +8,19 @@ release's tag.
 
 ## [Unreleased]
 
+## [0.16.5] - 2026-12-18
+
+### Fixed
+- A message added with `POST /tickets/{ticket_id}/messages` to a closed ticket now reopens it, as
+  osTicket does when the requester replies; before, the reply was added to a closed ticket and
+  could go unnoticed. The ticket gets its closed status's "Reopen Status" (or the default status
+  for new tickets), `reopened` is set, it is marked unanswered, and its history gets a "reopened"
+  event. It stays assigned.
+
+### Added
+- `reopen` (optional, default `true`) on `POST /tickets/{ticket_id}/messages`: `false` keeps a
+  closed ticket closed. The response has `reopened`.
+
 ## [0.16.4] - 2026-12-17
 
 ### Fixed

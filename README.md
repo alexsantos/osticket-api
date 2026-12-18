@@ -392,6 +392,9 @@ All endpoints require an `X-API-Key` header with a valid API key created in osTi
         -   `404` if the ticket does not exist.
         -   `409` if the ticket already has a `lastupdate` (nothing is changed).
 
+-   **POST /tickets/{ticket_id}/messages** — reopening closed tickets
+    -   A message (`type` `M`, the default) on a **closed** ticket reopens it, as osTicket does when the requester replies: the closed status's "Reopen Status" (Admin Panel → Manage → Lists → Ticket Statuses), otherwise the default status for new tickets, otherwise the first open status. `reopened` is set, the ticket is marked unanswered, the earlier "closed" events are annulled and a "reopened" event is added to its history. The ticket stays assigned. Send `"reopen": false` to keep it closed (e.g. for an auto-reply). The response has `"reopened": true` when it happened.
+
 -   **POST /tickets/{ticket_id}/messages/{entry_id}/attachments**
     -   **Description:** Attaches a file to an existing message of an existing ticket.
     -   **Path Parameter:**
